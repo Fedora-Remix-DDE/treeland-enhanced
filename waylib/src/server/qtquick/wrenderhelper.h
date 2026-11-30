@@ -6,18 +6,27 @@
 #include <wlr_fwd.h>
 #include <wglobal.h>
 
+#include <QByteArray>
 #include <QObject>
 #include <QQuickRenderTarget>
 #include <QSGRendererInterface>
+
+#include <memory>
+#ifdef ENABLE_VULKAN_RENDER
+#include <functional>
+#endif
 
 QT_BEGIN_NAMESPACE
 class QQuickRenderControl;
 class QSGTexture;
 class QSGPlainTexture;
 class QRhi;
+class QRhiRenderTarget;
+class QRhiRenderPassDescriptor;
+class QRhiTexture;
+class QRhiTextureRenderTarget;
 class QRhiCommandBuffer;
 QT_END_NAMESPACE
-
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
 class WRenderHelperPrivate;
@@ -35,6 +44,10 @@ public:
 
     static QSGRendererInterface::GraphicsApi getGraphicsApi(QQuickRenderControl *rc);
     static QSGRendererInterface::GraphicsApi getGraphicsApi();
+    // Drop the cached result of getGraphicsApi(). setupRendererBackend() calls
+    // this before changing the Qt graphics API so callers that queried the
+    // default earlier (tests, embedders) cannot keep a stale backend.
+    static void resetGraphicsApiCache();
 
     static wlr_buffer *toBuffer(wlr_renderer *renderer, QSGTexture *texture, QSGRendererInterface::GraphicsApi api);
 
@@ -59,21 +72,103 @@ public:
     };
 
     RenderTarget acquireRenderTarget(QQuickRenderControl *rc, wlr_buffer *buffer,
-                                     WGlobal::ColorLoadPolicy mode = WGlobal::ColorLoadPolicy::DontCare);
+                                     WGlobal::ColorLoadPolicy mode = WGlobal::ColorLoadPolicy::DontCare,
+                                     bool useVulkanBackdrop = false,
+                                     bool withDepthStencil = true);
+    QQuickRenderTarget preserveRenderTarget(wlr_buffer *buffer,
+                                            bool useVulkanBackdrop = false) const;
+    QQuickRenderTarget vulkanBackdropResumeRenderTarget(wlr_buffer *buffer) const;
+    bool acquireRenderBuffer(QQuickRenderControl *rc, wlr_buffer *buffer, const char *purpose);
+    bool releaseRenderBuffer(QQuickRenderControl *rc, wlr_buffer *buffer,
+                             QRhiTexture *renderTargetTexture, const char *purpose);
+    // Retire every BufferData cached for this renderer. Call this whenever the
+    // output/layer swapchain is replaced: the QRhi wrappers must be destroyed
+    // before the old swapchain's VkImages are destroyed, so QRhi's deferred
+    // image-view release is queued while the wlroots buffer is still alive.
+    void invalidateRenderBuffers();
+    void cleanupRetiredRenderResources(bool force = false);
     RenderTarget lastRenderTarget() const;
-
-#ifdef ENABLE_VULKAN_RENDER
-    // Record wlroots render_buffer FOREIGN acquire/release around Qt RHI pass.
-    void prepareVulkanRenderTarget(QRhiCommandBuffer *cb, const RenderTarget &rt);
-    void finishVulkanRenderTarget(QRhiCommandBuffer *cb, const RenderTarget &rt);
-#endif
     static wlr_renderer *createRenderer(wlr_backend *backend);
     static wlr_renderer *createRenderer(wlr_backend *backend, QSGRendererInterface::GraphicsApi api);
 
     static void setupRendererBackend(wlr_backend *testBackend = nullptr);
-    static QSGRendererInterface::GraphicsApi probe(wlr_backend *testBackend, const QList<QSGRendererInterface::GraphicsApi> &apiList);
+    static QSGRendererInterface::GraphicsApi probe(wlr_backend *testBackend,
+                                                   const QList<QSGRendererInterface::GraphicsApi> &apiList);
 
-    static bool makeTexture(QRhi *rhi, wlr_texture *handle, QSGPlainTexture *texture);
+    static bool makeTexture(QRhi *rhi, wlr_texture *handle, QSGPlainTexture *texture,
+                            bool forceVulkanShaderReadOnlyLayout = false);
+    static bool prepareTextureForSampling(QQuickRenderControl *rc,
+                                          wlr_renderer *renderer,
+                                          wlr_texture *texture,
+                                          wlr_buffer *sampledBuffer,
+                                          const char *purpose);
+    static bool finishTextureSampling(QQuickRenderControl *rc,
+                                      wlr_renderer *renderer,
+                                      wlr_texture *texture,
+                                      const char *purpose);
+    static void markBufferContentDirty(wlr_renderer *renderer, wlr_buffer *buffer);
+    static bool beginTextureSyncBatch(QQuickRenderControl *rc,
+                                      wlr_renderer *renderer,
+                                      bool verifyQueue);
+    static bool flushTextureSyncBatch(wlr_renderer *renderer);
+    static void abortTextureSyncBatch(wlr_renderer *renderer);
+    static bool beginTextureBarrierBatch(wlr_renderer *renderer,
+                                         bool release);
+    static bool flushTextureBarrierBatch(QQuickRenderControl *rc,
+                                         wlr_renderer *renderer,
+                                         const char *purpose);
+    static void abortTextureBarrierBatch(wlr_renderer *renderer);
+    static void setStageAsyncEnabled(wlr_renderer *renderer,
+                                     bool enabled);
+    static bool restrictVulkanTextureFormats(wlr_renderer *renderer);
+    static void resetVulkanFrameAliasLists(wlr_renderer *renderer);
+    // Build a render-pass descriptor for a render target that Waylib does not
+    // create itself (for example the blitter's rotation scratch target), with
+    // the same canonical dependency every Waylib-owned target uses. Qt's
+    // pipeline cache is shared per QSGRenderContext and does not include
+    // subpass dependencies in its key, so a target that keeps Qt's empty
+    // dependency list can end up binding a VkPipeline baked for a different
+    // dependency set (VUID-vkCmdDraw-renderPass-02684). Returns Qt's plain
+    // descriptor on non-Vulkan backends.
+    static std::unique_ptr<QRhiRenderPassDescriptor> newCompatibleRenderPassDescriptor(
+        QRhiTextureRenderTarget *renderTarget, const QByteArray &targetName);
+    // Register a QRhi cleanup callback that force-releases every
+    // Buffer/Texture/RenderBuffer QRhiResource still owned by the QRhi when
+    // it is destroyed, before its Vulkan allocator is torn down. Objects
+    // outside of waylib's control (client QML items, scenegraph caches) that
+    // outlive a QQuickRenderControl would otherwise leak VMA memory and hit
+    // the vmaDestroyAllocator "Some allocations were not freed" assertion.
+    // No-op for non-Vulkan backends; \a key only deduplicates registrations.
+    static void addVulkanTeardownSweep(QRhi *rhi, const void *key);
+
+#ifdef ENABLE_VULKAN_RENDER
+    // Resource destruction must follow the frame slot whose submission last
+    // used the resource. On Qt 6.12, endOffscreenFrame() no longer waits for
+    // the GPU unless a readback was requested; on Qt 6.11 it does wait, but
+    // QRhi still defers native image-view release to the next
+    // executeDeferredReleases(). Keeping wlroots textures and buffers until
+    // that point is required on both versions. A cleanup retired while a
+    // frame is recording is attached to the current slot and drained after the
+    // next beginOffscreenFrame() that waits the same slot; one retired after
+    // endOffscreenFrame() is attached to the slot that just ended. In both
+    // cases QRhi's own executeDeferredReleases() has already run before the
+    // callback, so native image views are gone before wlroots textures and
+    // buffers are released.
+    static void beginVulkanFrame(QRhi *rhi);
+    static void endVulkanFrame(QRhi *rhi);
+    static void retireVulkanResource(QRhi *rhi, std::function<void()> cleanup);
+    static void retireVulkanResourceAfterFrame(QRhi *rhi,
+                                               std::function<void()> cleanup);
+    // Wait the device queue, let QRhi release its deferred native objects and
+    // run every remaining wlroots-side cleanup. Used by the render-window
+    // destructor before the QQuickRenderControl destroys the QRhi.
+    static void finishVulkanRetirements(QRhi *rhi);
+    // Run wlroots-side cleanups that had to be parked while QRhi was inside
+    // its own runCleanup() (destroying a BufferData there would remove a keyed
+    // cleanup callback from the QHash being iterated). Safe only after QRhi is
+    // gone.
+    static void flushDeferredVulkanCleanups();
+#endif
 
     struct TextureEntry {
         wlr_buffer *buffer;
@@ -90,6 +185,15 @@ public:
                                        QRhiTexture *texture, QRhi *rhi, int rhiFlags);
     static wlr_buffer *lookupBuffer(const QRhiRenderTarget *rt);
     static wlr_buffer *lookupBuffer(const QRhiTexture *texture);
+    // VkImageUsageFlags of the wlroots render buffer behind \a texture, or 0
+    // when the texture is not a tracked output render target. The
+    // RenderBufferBlitter uses it to require VK_IMAGE_USAGE_SAMPLED_BIT before
+    // sampling the canvas directly instead of copying it.
+    static quint32 lookupBufferUsage(const QRhiTexture *texture);
+    // False when WAYLIB_VULKAN_DIRECT_BACKDROP=0. It gates both the wlroots
+    // sampled-usage opt-in and the direct backdrop path, so disabling it also
+    // removes the extra VkImage usage from every output buffer.
+    static bool vulkanDirectBackdropEnabled();
 
 Q_SIGNALS:
     void sizeChanged();
