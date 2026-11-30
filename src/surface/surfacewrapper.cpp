@@ -319,6 +319,8 @@ void SurfaceWrapper::invalidate()
     }
     for (auto subS : std::as_const(m_subSurfaces)) {
         subS->m_parentSurface = nullptr;
+        if (subS->m_inputPopupPlacementParent == this)
+            subS->m_inputPopupPlacementParent = nullptr;
     }
 
     updateHasActiveCapability(ActiveControlState::MappedOrSplash, false);
@@ -1270,6 +1272,18 @@ SurfaceWrapper *SurfaceWrapper::parentSurface() const
     return m_parentSurface;
 }
 
+SurfaceWrapper *SurfaceWrapper::inputPopupPlacementParent() const
+{
+    return m_inputPopupPlacementParent;
+}
+
+void SurfaceWrapper::setInputPopupPlacementParent(SurfaceWrapper *parent)
+{
+    if (m_inputPopupPlacementParent == parent)
+        return;
+    m_inputPopupPlacementParent = parent;
+}
+
 Output *SurfaceWrapper::ownsOutput() const
 {
     return m_ownsOutput;
@@ -1856,7 +1870,14 @@ void SurfaceWrapper::updateVisible()
 void SurfaceWrapper::updateSubSurfaceStacking()
 {
     SurfaceWrapper *lastSurface = this;
+    auto *container = parentItem();
     for (auto surface : std::as_const(m_subSurfaces)) {
+        // Input-method popups and XWayland popup-like surfaces are children in
+        // the ownership tree but are rendered in m_popupContainer.  They are
+        // not siblings of this surface, so they cannot participate in this
+        // child-order walk and must keep their own container stacking.
+        if (!surface || surface->parentItem() != container)
+            continue;
         surface->stackAfter(lastSurface);
         lastSurface = surface->stackLastSurface();
     }
@@ -1877,9 +1898,19 @@ void SurfaceWrapper::ensureAboveParent()
 
     // Surface that should sit directly below this child: the previous sibling's
     // top-most surface, or the parent itself if this is the first child.
+    // Cross-container popups (input-method candidates, XWayland popup-like
+    // surfaces) are not siblings here, so skip them when looking for the
+    // anchor.
     const auto &siblings = m_parentSurface->m_subSurfaces;
-    int myPos = siblings.lastIndexOf(this);
-    SurfaceWrapper *below = (myPos > 0) ? siblings[myPos - 1]->stackLastSurface() : m_parentSurface;
+    const int myPos = siblings.lastIndexOf(this);
+    SurfaceWrapper *below = m_parentSurface;
+    for (int i = myPos - 1; i >= 0; --i) {
+        auto *candidate = siblings.at(i);
+        if (!candidate || candidate->parentItem() != parentItem())
+            continue;
+        below = candidate->stackLastSurface();
+        break;
+    }
     int belowIndex = children.indexOf(below);
     if (belowIndex == -1)
         return;
@@ -3117,14 +3148,36 @@ void SurfaceWrapper::closeSurface()
 
 SurfaceWrapper *SurfaceWrapper::stackFirstSurface() const
 {
-    return m_subSurfaces.isEmpty() ? const_cast<SurfaceWrapper *>(this)
-                                   : m_subSurfaces.first()->stackFirstSurface();
+    // Only sub-surfaces in the same QML container participate in this
+    // surface's sibling stacking.  Input-method candidate windows and
+    // XWayland popup-like surfaces are kept as sub-surfaces for ownership and
+    // placement, but live in m_popupContainer so they stay above every
+    // workspace window.  Returning one of them here makes stackBefore/After()
+    // target a non-sibling and silently fail (QQuickItem::stackAfter requires
+    // both items to share parentItem()), which leaves the clicked window below
+    // the one it should cover.
+    auto *container = parentItem();
+    for (auto *surface : std::as_const(m_subSurfaces)) {
+        if (!surface || surface->parentItem() != container)
+            continue;
+        return surface->stackFirstSurface();
+    }
+    return const_cast<SurfaceWrapper *>(this);
 }
 
 SurfaceWrapper *SurfaceWrapper::stackLastSurface() const
 {
-    return m_subSurfaces.isEmpty() ? const_cast<SurfaceWrapper *>(this)
-                                   : m_subSurfaces.last()->stackLastSurface();
+    // See stackFirstSurface(): skip sub-surfaces that are rendered in another
+    // container.  They are above this surface by container layering and must
+    // not be used as a sibling anchor.
+    auto *container = parentItem();
+    for (auto it = m_subSurfaces.crbegin(); it != m_subSurfaces.crend(); ++it) {
+        auto *surface = *it;
+        if (!surface || surface->parentItem() != container)
+            continue;
+        return surface->stackLastSurface();
+    }
+    return const_cast<SurfaceWrapper *>(this);
 }
 
 bool SurfaceWrapper::hasChild(SurfaceWrapper *child) const
@@ -3233,10 +3286,14 @@ void SurfaceWrapper::stackToLast()
     if (!parentItem())
         return;
 
-    if (m_parentSurface) {
+    if (m_parentSurface && m_parentSurface->parentItem() == parentItem()) {
         m_parentSurface->stackToLast();
         stackAfter(m_parentSurface->stackLastSurface());
     } else {
+        // Also covers sub-surfaces rendered in another container (input-method
+        // popups, XWayland popup-like surfaces): they are not siblings of
+        // their owner, so they can only be stacked among children of their own
+        // container.
         auto last = parentItem()->childItems().last();
         stackAfter(last);
     }
@@ -3247,10 +3304,11 @@ void SurfaceWrapper::stackToFirst()
     if (!parentItem())
         return;
 
-    if (m_parentSurface) {
+    if (m_parentSurface && m_parentSurface->parentItem() == parentItem()) {
         m_parentSurface->stackToFirst();
         stackBefore(m_parentSurface->stackFirstSurface());
     } else {
+        // See stackToLast().
         auto first = parentItem()->childItems().first();
         stackBefore(first);
     }
