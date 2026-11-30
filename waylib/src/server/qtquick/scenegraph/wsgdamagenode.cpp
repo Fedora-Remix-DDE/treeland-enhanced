@@ -582,6 +582,10 @@ void WSGDamageNode::updateWorld(const QMatrix4x4 &parentWorld,
                     fresh -= committed().bounds;
                 source += fresh;
             }
+            // This survives subsequent settles and renders of other viewports.
+            // A clean latest frame alone cannot prove an older sample is valid.
+            if (localGeometryDirty || !source.isEmpty())
+                ++backdrop->m_sampleRevision;
             if (!source.isEmpty()) {
                 extra = expandedBackdropDamage(backdrop, source);
                 backdropDamage += source & WPixmanRegion(bounds);
@@ -749,7 +753,7 @@ void WSGDamageNode::resetWorldVisibleRecursive()
 
 void WSGDamageNode::computeWorldVisibility(WPixmanRegion &worldFrontOpaque,
                                            WPixmanRegion &worldFrontBackdrop,
-                                           QList<QRect> *backdropSamples)
+                                           QList<WSGBackdropSample> *backdropSamples)
 {
     if (Q_UNLIKELY(m_world.dirty)) {
         // Structurally inactive (opacity-blocked or contentless): the damage
@@ -787,7 +791,7 @@ void WSGDamageNode::computeWorldVisibility(WPixmanRegion &worldFrontOpaque,
 
 void WSGDamageNode::computeWorldVisibilityImpl(WPixmanRegion &worldFrontOpaque,
                                                WPixmanRegion &worldFrontBackdrop,
-                                               QList<QRect> *backdropSamples)
+                                               QList<WSGBackdropSample> *backdropSamples)
 {
     bool visibleBelow = false;
     for (WSGDamageNode *child = m_lastChild; child; child = child->m_prev) {
@@ -823,7 +827,7 @@ void WSGDamageNode::computeWorldVisibilityImpl(WPixmanRegion &worldFrontOpaque,
                     const QRect sample =
                         backdropCopiedBounds(backdrop, world().visibleRegion.boundingRect());
                     if (!sample.isEmpty())
-                        backdropSamples->append(sample);
+                        backdropSamples->append({sample, backdrop});
                 }
             }
             worldFrontOpaque -= world().bounds;

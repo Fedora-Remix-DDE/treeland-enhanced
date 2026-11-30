@@ -23,10 +23,17 @@ namespace {
 QObject *installQmlFileSelector(QQmlEngine *engine)
 {
     auto selector = new QQmlFileSelector(engine);
-    const auto api = QQuickWindow::graphicsApi();
+    QString backend = QStringLiteral("gles");
+    // QQuickWindow::graphicsApi() reports the RHI API and may still say OpenGL
+    // when the separate software scene graph backend is active, so consult the
+    // effective scene graph backend first.
+    if (QQuickWindow::sceneGraphBackend() == QLatin1String("software"))
+        backend = QStringLiteral("software");
+    else if (QQuickWindow::graphicsApi() == QSGRendererInterface::Vulkan)
+        backend = QStringLiteral("vulkan");
     selector->setExtraSelectors({
         QStringLiteral("treeland"),
-        api == QSGRendererInterface::Vulkan ? QStringLiteral("vulkan") : QStringLiteral("gles"),
+        backend,
     });
     return selector;
 }

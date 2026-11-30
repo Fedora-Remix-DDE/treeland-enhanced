@@ -11,7 +11,9 @@
 #include <QSGDynamicTexture>
 #include <QMatrix4x4>
 #include <QMargins>
+#include <QRectF>
 #include <QString>
+#include <QVector>
 
 QT_BEGIN_NAMESPACE
 class QQuickItem;
@@ -22,6 +24,26 @@ QT_END_NAMESPACE
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
 class WOutputRenderWindow;
+
+// Parameters of the Vulkan-only built-in backdrop blur. The public Blur QML
+// item keeps its existing interface; on Vulkan and outside the Liquid Glass
+// branch it forwards these values to the blitter instead of instantiating a
+// QML MultiEffect layer chain.
+struct WVulkanBlurParams
+{
+    bool active = false;
+    bool blurEnabled = false;
+    qreal blurAmount = 0.0;
+    int blurMax = 0;
+    qreal blurMultiplier = 0.0;
+    qreal saturation = 0.0;
+    qreal radius = 0.0;
+    QRectF frameRect;
+    QVector<QRectF> regionRects;
+
+    bool operator==(const WVulkanBlurParams &) const = default;
+};
+
 class WAYLIB_SERVER_EXPORT WRenderBufferNode : public QSGRenderNode {
 public:
     inline QSizeF size() const {
@@ -42,11 +64,13 @@ public:
 
     void resize(const QSizeF &size);
     void setContentItem(QQuickItem *item);
+    bool contentHasClip() const;
 
     typedef void(*TextureChangedNotifer)(WRenderBufferNode *node, void *data);
-    void setTextureChangedCallback(TextureChangedNotifer callback, void *data);
+    void setTextureChangedCallback(TextureChangedNotifer callback, void *data,
+                                   QObject *context);
     inline void doNotifyTextureChanged() {
-        if (!m_renderCallback)
+        if (!m_renderCallback || !m_callbackContext)
             return;
         m_renderCallback(this, m_callbackData);
     }
@@ -64,6 +88,17 @@ public:
     void setDamageExpansion(const QMargins &margins);
     void setDamageExpansion(int px);
     QMargins damageExpansion() const { return m_damageExpansion; }
+
+    void setVulkanBlurParams(const WVulkanBlurParams &params);
+    const WVulkanBlurParams &vulkanBlurParams() const { return m_vulkanBlurParams; }
+
+    // True when this node still owns a cached backdrop snapshot matching the
+    // damage graph's current revision. The renderer uses it to avoid widening
+    // a partial foreground redraw to every backdrop sample whose cached
+    // texture can simply be sampled again.
+    virtual bool hasValidBackdropSnapshot(quint64 nodeId, quint64 sampleRevision,
+                                          quint64 sceneRevision) const;
+
 
     // Debug: what this node copied and what it drew, captured on the last
     // render. The blur's input is the copy of the framebuffer taken in
@@ -114,9 +149,11 @@ protected:
     QRectF m_rect;
     QMatrix4x4 m_sceneMatrix;
     QMargins m_damageExpansion;
+    WVulkanBlurParams m_vulkanBlurParams;
     QScopedPointer<QSGTexture> m_texture;
     TextureChangedNotifer m_renderCallback = nullptr;
     void *m_callbackData = nullptr;
+    QPointer<QObject> m_callbackContext;
     CopyInfo m_copyInfo;
 };
 

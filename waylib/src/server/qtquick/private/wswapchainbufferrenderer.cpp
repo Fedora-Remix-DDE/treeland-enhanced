@@ -6,8 +6,10 @@
 #include "woutput.h"
 #include "wsgbatchrenderer_p.h"
 #include "wsgdamagetracker_p.h"
+#include "wrenderhelper.h"
 
 #include <private/qquickwindow_p.h>
+#include <rhi/qrhi.h>
 #include <drm_fourcc.h>
 #include <wlr_all.h>
 
@@ -36,6 +38,25 @@ WSwapchainBufferRenderer::WSwapchainBufferRenderer(QQuickItem *parent)
 }
 
 WSwapchainBufferRenderer::~WSwapchainBufferRenderer() = default;
+
+void WSwapchainBufferRenderer::retireSwapchain(QQuickWindow *window, wlr_swapchain *swapchain)
+{
+    if (!swapchain)
+        return;
+
+    std::shared_ptr<wlr_swapchain> retired(swapchain, wlr_swapchain_destroy);
+    if (window && window->rhi() && window->rhi()->backend() == QRhi::Vulkan)
+        WRenderHelper::retireVulkanResource(window->rhi(), [retired] {});
+}
+
+void WSwapchainBufferRenderer::retireSwapchain(wlr_swapchain *swapchain)
+{
+    if (!swapchain)
+        return;
+
+    invalidateRenderBuffers();
+    retireSwapchain(window(), swapchain);
+}
 
 const wlr_damage_ring *WSwapchainBufferRenderer::damageRing() const
 {
@@ -99,7 +120,11 @@ wlr_buffer *WSwapchainBufferRenderer::render(uint32_t format, RenderFlags flags,
 
     WPixmanRegion ageDamage;
     wlr_damage_ring_rotate_buffer(m_damageRing.get(), buffer.get(), ageDamage);
-    render(WDamageRegion(ageDamage));
+    if (!render(WDamageRegion(ageDamage))) {
+        wlr_damage_ring_add_whole(m_damageRing.get());
+        WBufferRenderer::endRender();
+        return nullptr;
+    }
 
     return currentBuffer();
 }

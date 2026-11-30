@@ -107,8 +107,19 @@
             "flags": ["global"],
             "name": "Adaptive Sync Enabled",
             "name[zh_CN]": "启用自适应同步",
-            "description": "Whether adaptive sync was enabled in the last committed output state.",
-            "description[zh_CN]": "当前输出上次提交的状态是否启用了自适应同步。",
+            "description": "Whether adaptive sync was enabled in the last committed output state. Used by the GLES2 renderer.",
+            "description[zh_CN]": "当前输出上次提交的状态是否启用了自适应同步。供 GLES2 渲染器使用。",
+            "permissions": "readwrite",
+            "visibility": "public"
+        },
+        "vulkanAdaptiveSyncPolicy": {
+            "value": "auto",
+            "serial": 1,
+            "flags": ["global"],
+            "name": "Vulkan Adaptive Sync Policy",
+            "name[zh_CN]": "Vulkan 自适应同步策略",
+            "description": "Adaptive sync policy for the Vulkan renderer on physical DRM outputs: auto, enabled, or disabled. Ignored by the GLES2 renderer.",
+            "description[zh_CN]": "Vulkan 渲染器在物理 DRM 输出上的自适应同步策略：auto、enabled 或 disabled。GLES2 渲染器忽略此项。",
             "permissions": "readwrite",
             "visibility": "public"
         },

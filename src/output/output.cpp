@@ -11,6 +11,7 @@
 #include "core/rootsurfacecontainer.h"
 #include "dconfig/dconfigmanager.h"
 #include "outputconfig.hpp"
+#include "outputsyncpolicy.h"
 #include "placement/placement.h"
 #include "core/waylandserver.h"
 #include "surface/surfacewrapper.h"
@@ -638,7 +639,6 @@ void Output::activate()
 
     // Enable on default
     auto wlrOutput = native->handle();
-    WOutputStateGuard newState;
     // Don't care for WOutput::isEnabled, must do WOutput::commit here,
     // In order to ensure trigger wlr_output frame signal, WOutputRenderWindow
     // needs this signal to render next frame. Because the frame signal
@@ -652,20 +652,65 @@ void Output::activate()
     const bool cachedEnabled = native->property("_Enabled").toBool();
     const bool outputEnabled = wlrOutput->enabled;
     if (!cachedEnabled || !outputEnabled) {
+        wlr_output_mode *modeToSet = nullptr;
+        bool setScale = false;
+        float scaleToSet = 1.0f;
         if (!wlrOutput->current_mode) {
-            auto mode = wlr_output_preferred_mode(wlrOutput);
-            if (mode) {
-                wlr_output_state_set_mode(newState.get(), mode);
-
+            modeToSet = wlr_output_preferred_mode(wlrOutput);
+            if (modeToSet) {
                 // TODO: read user config
-                wlr_output_state_set_scale(newState.get(), preferredScaleFactor({ mode->width, mode->height }));
+                scaleToSet = preferredScaleFactor({ modeToSet->width, modeToSet->height });
+                setScale = true;
             }
         } else {
             // TODO: read user config
-            wlr_output_state_set_scale(newState.get(), preferredScaleFactor(native->size()));
+            scaleToSet = preferredScaleFactor(native->size());
+            setScale = true;
         }
-        wlr_output_state_set_enabled(newState.get(), true);
-        const bool commitOk = wlr_output_commit_state(wlrOutput, newState.get());
+
+        bool commitOk = false;
+        if (OutputSyncPolicy::isVulkanDrmOutput(wlrOutput)) {
+            const bool outputPresent = m_config != nullptr;
+            const auto policy = OutputSyncPolicy::parsePolicy(
+                outputPresent ? m_config->vulkanAdaptiveSyncPolicy() : QString());
+            const bool adaptiveSyncCandidate =
+                OutputSyncPolicy::wantsAdaptiveSync(policy, wlrOutput->adaptive_sync_supported);
+            auto populateState = [&](wlr_output_state *state, bool adaptiveSync) {
+                if (modeToSet)
+                    wlr_output_state_set_mode(state, modeToSet);
+                if (setScale)
+                    wlr_output_state_set_scale(state, scaleToSet);
+                wlr_output_state_set_enabled(state, true);
+                wlr_output_state_set_adaptive_sync_enabled(state, adaptiveSync);
+            };
+            bool effectiveAdaptiveSync = false;
+            commitOk = OutputSyncPolicy::commitWithAdaptiveSyncFallback(
+                adaptiveSyncCandidate,
+                [&](bool adaptiveSync) {
+                    WOutputStateGuard probe;
+                    populateState(probe.get(), adaptiveSync);
+                    return native->testState(probe.get());
+                },
+                [&](bool adaptiveSync) {
+                    WOutputStateGuard state;
+                    populateState(state.get(), adaptiveSync);
+                    return wlr_output_commit_state(wlrOutput, state.get());
+                },
+                &effectiveAdaptiveSync);
+            if (adaptiveSyncCandidate && !effectiveAdaptiveSync && commitOk) {
+                qCWarning(lcTlOutput)
+                    << "Adaptive sync unavailable on output" << native->name()
+                    << "- enabled without adaptive sync";
+            }
+        } else {
+            WOutputStateGuard newState;
+            if (modeToSet)
+                wlr_output_state_set_mode(newState.get(), modeToSet);
+            if (setScale)
+                wlr_output_state_set_scale(newState.get(), scaleToSet);
+            wlr_output_state_set_enabled(newState.get(), true);
+            commitOk = wlr_output_commit_state(wlrOutput, newState.get());
+        }
         if (!commitOk) {
             qCCritical(lcTlCore, "commit failed on output %s", wlrOutput->name);
             return;

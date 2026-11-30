@@ -5,8 +5,10 @@
 #include "wscoplistener.h"
 #include "wseat.h"
 #include "private/wsurface_p.h"
+#include "utils/private/wvulkantrace_p.h"
 #include "woutput.h"
 #include "wsubsurface.h"
+#include "wrenderhelper.h"
 #include "wayliblogging.h"
 
 #include <wlr_all.h>
@@ -64,6 +66,13 @@ void WSurfacePrivate::connect()
 {
     W_Q(WSurface);
     q->listeners()->add(&handle->events.commit, this, &WSurfacePrivate::on_commit);
+    if (WVulkanTrace::enabled()) {
+        q->listeners()->add(&handle->events.commit, q, [q, this] (void *) {
+            WVulkanTrace::surfaceCommit(q, q->pid(), handle->current.seq,
+                                        handle->current.committed,
+                                        q->buffer());
+        });
+    }
     q->listeners()->add(&handle->events.map, q, &WSurface::mappedChanged);
     q->listeners()->add(&handle->events.unmap, q, &WSurface::mappedChanged);
     q->listeners()->add(&handle->events.new_subsurface, q,
@@ -124,6 +133,8 @@ void WSurfacePrivate::updateBuffer()
     if (handle->buffer)
         buffer = &handle->buffer->base;
 
+    if (buffer && handle->compositor)
+        WRenderHelper::markBufferContentDirty(handle->compositor->renderer, buffer);
     setBuffer(buffer);
 }
 
@@ -451,11 +462,16 @@ wlr_buffer *WSurface::buffer() const
 
 void WSurface::notifyFrameDone()
 {
-    /* This lets the client know that we've displayed that frame and it can
-    * prepare another one now if it likes. */
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    wlr_surface_send_frame_done(handle(), &now);
+    notifyFrameDone(now);
+}
+
+void WSurface::notifyFrameDone(const struct timespec &when)
+{
+    /* This lets the client know that we've displayed that frame and it can
+    * prepare another one now if it likes. */
+    wlr_surface_send_frame_done(handle(), &when);
 }
 
 void WSurface::enterOutput(WOutput *output)

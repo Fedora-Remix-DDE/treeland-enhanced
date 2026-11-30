@@ -44,14 +44,17 @@
 #include <QLocalSocket>
 #include <QLoggingCategory>
 #include <QMetaMethod>
+#include <QQuickWindow>
 #include <QTranslator>
 #include <QDir>
 #include <QStandardPaths>
 
 #include <cerrno>
+#include <cstdlib>
 #include <fcntl.h>
 #include <functional>
 #include <memory>
+#include <pwd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -104,6 +107,16 @@ public:
                     q, &Treeland::SessionChanged);
             connect(server->sessionManager(), &SessionManager::xwaylandAuthChanged,
                     q, &Treeland::XWaylandAuthChanged);
+            connect(server->window(),
+                    &QQuickWindow::sceneGraphError,
+                    q,
+                    [] (QQuickWindow::SceneGraphError error, const QString &message) {
+                        qCCritical(lcTlCore) << "Scene graph rendering failed; exiting compositor"
+                                             << "backend" << QQuickWindow::sceneGraphBackend()
+                                             << "error" << error
+                                             << "message" << message;
+                        QCoreApplication::exit(EXIT_FAILURE);
+                    });
 
 #ifndef DISABLE_XWAYLAND
             if (qEnvironmentVariableIsEmpty("WLR_XWAYLAND"))

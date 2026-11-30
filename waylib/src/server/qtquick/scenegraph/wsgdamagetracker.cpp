@@ -91,8 +91,12 @@ void WSGDamageTracker::settle()
             // The geometry/visibility walk produces them for free; a future
             // backdrop pass is expected to drop the extra argument.
             m_backdropSamples.clear();
+            m_backdropSampleRecords.clear();
             m_root->computeWorldVisibility(worldFrontOpaque, worldFrontBackdrop,
-                                           &m_backdropSamples);
+                                           &m_backdropSampleRecords);
+            m_backdropSamples.reserve(m_backdropSampleRecords.size());
+            for (const auto &sample : std::as_const(m_backdropSampleRecords))
+                m_backdropSamples.append(sample.rect);
         } else {
             // Geometry and visibility did not change, so the visible backdrop
             // samples cannot have changed either: keep the previous list, which

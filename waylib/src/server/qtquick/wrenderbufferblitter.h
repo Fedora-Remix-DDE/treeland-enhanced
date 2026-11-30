@@ -6,6 +6,8 @@
 #include <wglobal.h>
 #include <WOutput>
 #include <QQuickItem>
+#include <QAtomicInt>
+#include <QVariantMap>
 
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
@@ -18,11 +20,16 @@ class Q_DECL_EXPORT WRenderBufferBlitter : public QQuickItem, public WObject
     Q_PROPERTY(QQuickItem* content READ content CONSTANT)
     Q_PROPERTY(bool offscreen READ offscreen WRITE setOffscreen NOTIFY offscreenChanged FINAL)
     Q_PROPERTY(int damageExpansion READ damageExpansion WRITE setDamageExpansion NOTIFY damageExpansionChanged FINAL)
+    Q_PROPERTY(QVariantMap vulkanBlurConfig READ vulkanBlurConfig WRITE setVulkanBlurConfig NOTIFY vulkanBlurConfigChanged FINAL)
     QML_NAMED_ELEMENT(RenderBufferBlitter)
 
 public:
     explicit WRenderBufferBlitter(QQuickItem *parent = nullptr);
     ~WRenderBufferBlitter();
+
+    // Number of live items. Lets the per-frame scene walk in
+    // WBufferRenderer short-circuit when no blitter exists anywhere.
+    static int liveCount() { return s_liveCount.loadRelaxed(); }
 
     QQuickItem *content() const;
 
@@ -31,15 +38,20 @@ public:
 
     int damageExpansion() const;
     void setDamageExpansion(int px);
+    QVariantMap vulkanBlurConfig() const;
+    void setVulkanBlurConfig(const QVariantMap &config);
 
 Q_SIGNALS:
     void offscreenChanged();
     void damageExpansionChanged();
+    void vulkanBlurConfigChanged();
 
 private Q_SLOTS:
     void invalidateSceneGraph();
 
 private:
+    static QAtomicInt s_liveCount;
+
     QSGNode *updatePaintNode(QSGNode *, UpdatePaintNodeData *) override;
     void itemChange(ItemChange, const ItemChangeData &) override;
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;

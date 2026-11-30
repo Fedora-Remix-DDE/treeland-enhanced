@@ -51,6 +51,7 @@ public:
     wlr_buffer *buffer() const;
 
     void notifyFrameDone();
+    void notifyFrameDone(const struct timespec &when);
 
     bool isSubsurface() const;
     WSurface *rootSurface() const;

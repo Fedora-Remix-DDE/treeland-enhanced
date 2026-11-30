@@ -14,7 +14,10 @@ class WAYLIB_SERVER_EXPORT WCursorBufferRenderer : public WSwapchainBufferRender
 public:
     using WSwapchainBufferRenderer::WSwapchainBufferRenderer;
 
-    static bool prepareSoftwareCapture(WOutput *output, const QSize &size);
+    static bool prepareSoftwareCapture(WOutput *output, const QSize &size,
+                                       WCursorBufferRenderer *renderer = nullptr);
+    static bool configureCursorSwapchain(WOutput *output, const QSize &size, uint32_t format,
+                                         WCursorBufferRenderer *renderer = nullptr);
 
 private:
     wlr_swapchain *swapchain() const override;

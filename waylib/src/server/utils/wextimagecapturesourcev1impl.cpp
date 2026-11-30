@@ -5,6 +5,7 @@
 #include "wbufferrenderer_p.h"
 #include "woutputrenderwindow.h"
 #include "woutput.h"
+#include "wrenderhelper.h"
 #include "wqmlhelper_p.h"
 #include "wtools.h"
 #include "wayliblogging.h"
@@ -268,10 +269,7 @@ bool WExtImageCaptureSourceV1Impl::configureFormats()
         return true;
     }
 
-    if (!renderer->impl->get_render_formats)
-        return false;
-
-    const auto *formats = renderer->impl->get_render_formats(renderer);
+    const auto *formats = WRenderHelper::renderFormats(renderer);
     if (!formats)
         return false;
 
@@ -345,12 +343,16 @@ void WExtImageCaptureSourceV1Impl::handleRenderEnd()
     clock_gettime(CLOCK_MONOTONIC, &now);
     std::list<PendingFrame> frames;
     frames.swap(m_pendingFrames);
+    const bool failed = !m_renderWindow || m_renderWindow->frameRenderingFailed();
     for (auto &pending : frames) {
         if (!pending.frame)
             continue;
 
         pending.destroyListener.disconnect();
-        wlr_ext_image_copy_capture_frame_v1_ready(pending.frame, WL_OUTPUT_TRANSFORM_NORMAL, &now);
+        if (failed || !pending.recorded)
+            wlr_ext_image_copy_capture_frame_v1_fail(pending.frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
+        else
+            wlr_ext_image_copy_capture_frame_v1_ready(pending.frame, WL_OUTPUT_TRANSFORM_NORMAL, &now);
     }
 }
 
@@ -448,18 +450,29 @@ void WExtImageCaptureSourceV1Impl::renderShm(wlr_ext_image_copy_capture_frame_v1
     if (!wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_WRITE,
                                           &data, &format, &stride)) {
         m_renderer->endRender();
+        m_renderer->invalidateRenderBuffers(false);
         m_lockedCaptureBuffer.reset();
         wlr_ext_image_copy_capture_frame_v1_fail(frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
         return;
     }
 
-    m_renderer->render(bufferAgeDamage);
+    const bool completed = m_renderer->render(bufferAgeDamage);
     wlr_buffer_end_data_ptr_access(buffer);
     m_renderer->endRender();
+    // The target is a caller-owned client buffer; drop the cached QRhi target
+    // through the deferred retirement path so its strong reference is released
+    // only after QRhi's native image views are gone.
+    m_renderer->invalidateRenderBuffers(false);
+    if (!completed) {
+        m_lockedCaptureBuffer.reset();
+        wlr_ext_image_copy_capture_frame_v1_fail(frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
+        return;
+    }
 
     auto &pending = m_pendingFrames.emplace_back();
     pending.frame = frame;
     pending.buffer = std::move(m_lockedCaptureBuffer);
+    pending.recorded = true;
     pending.destroyListener.init(&frame->events.destroy, &pending, &PendingFrame::invalidate);
 }
 
@@ -482,8 +495,9 @@ bool WExtImageCaptureSourceV1Impl::beginRender(wlr_ext_image_copy_capture_frame_
     // means the target content cannot be trusted and is cleared instead.
     const auto mode = bufferAgeDamage.isFull ? WGlobal::ColorLoadPolicy::Clear
                                              : WGlobal::ColorLoadPolicy::Preserve;
-    if (!m_renderer->beginRender(buffer, mode)) {
+    if (!m_renderer->beginRender(buffer, mode, true)) {
         qCWarning(lcWlImageCapture) << "Cannot render the capture into the client buffer";
+        m_renderer->invalidateRenderBuffers(false);
         m_lockedCaptureBuffer.reset();
         wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
         return false;
@@ -495,15 +509,23 @@ bool WExtImageCaptureSourceV1Impl::beginRender(wlr_ext_image_copy_capture_frame_
 void WExtImageCaptureSourceV1Impl::finishRender(wlr_ext_image_copy_capture_frame_v1 *dst_frame,
                                                 const WDamageRegion &bufferAgeDamage)
 {
-    m_renderer->render(bufferAgeDamage);
+    const bool completed = m_renderer->render(bufferAgeDamage);
     m_renderer->endRender();
+    m_renderer->invalidateRenderBuffers(false);
+    if (!completed) {
+        m_lockedCaptureBuffer.reset();
+        wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
+        return;
+    }
 
     // Keep the client buffer alive until the frame is reported ready, even if
     // the protocol frame dies first.
     auto &pending = m_pendingFrames.emplace_back();
     pending.frame = dst_frame;
     pending.buffer = std::move(m_lockedCaptureBuffer);
+    pending.recorded = true;
     pending.destroyListener.init(&dst_frame->events.destroy, &pending, &PendingFrame::invalidate);
+    m_renderWindow->requireCaptureCompletion();
 }
 
 wlr_ext_image_capture_source_v1_cursor *WExtImageCaptureSourceV1Impl::get_pointer_cursor(

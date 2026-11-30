@@ -11,12 +11,16 @@ import QtQuick.Controls
 Popup {
     property string hintText
     modal: false
-    background: D.FloatingPanel {
+    background: Blur {
         anchors.fill: parent
         radius: 12
-        blurRadius: 12
-        backgroundColor: D.Palette {
-            normal: Qt.rgba(238 / 255, 238 / 255, 238 / 255, 0.3)
+        blurMax: 12
+        glassEnabled: false
+
+        Rectangle {
+            anchors.fill: parent
+            radius: 12
+            color: Qt.rgba(238 / 255, 238 / 255, 238 / 255, 0.3)
         }
     }
 
@@ -29,6 +33,7 @@ Popup {
         }
         Text {
             text: hintText
+            textFormat: Text.PlainText
             color: palette.windowText
             font: D.DTK.fontManager.t10
         }

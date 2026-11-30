@@ -13,6 +13,8 @@
 
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
+QAtomicInt WRenderBufferBlitter::s_liveCount{0};
+
 class Q_DECL_HIDDEN BlitTextureProvider : public QSGTextureProvider {
 public:
     BlitTextureProvider()
@@ -97,6 +99,8 @@ public:
     QQuickItem *container = nullptr;
     mutable BlitTextureProvider *tp = nullptr;
     int damageExpansion = 0;
+    QVariantMap vulkanBlurConfig;
+    WVulkanBlurParams vulkanBlurParams;
 };
 
 class Q_DECL_HIDDEN Content : public QQuickItem
@@ -218,11 +222,12 @@ WRenderBufferBlitter::WRenderBufferBlitter(QQuickItem *parent)
     setFlag(ItemHasContents);
     W_D(WRenderBufferBlitter);
     d->init();
+    s_liveCount.fetchAndAddRelaxed(1);
 }
 
 WRenderBufferBlitter::~WRenderBufferBlitter()
 {
-
+    s_liveCount.fetchAndAddRelaxed(-1);
 }
 
 QQuickItem *WRenderBufferBlitter::content() const
@@ -261,6 +266,57 @@ void WRenderBufferBlitter::setDamageExpansion(int px)
     Q_EMIT damageExpansionChanged();
 }
 
+static WVulkanBlurParams parseVulkanBlurParams(const QVariantMap &map)
+{
+    WVulkanBlurParams params;
+    params.active = map.value(QStringLiteral("active")).toBool();
+    params.blurEnabled = map.value(QStringLiteral("blurEnabled")).toBool();
+    params.blurAmount = map.value(QStringLiteral("blurAmount")).toReal();
+    params.blurMax = map.value(QStringLiteral("blurMax")).toInt();
+    params.blurMultiplier = map.value(QStringLiteral("blurMultiplier")).toReal();
+    params.saturation = map.value(QStringLiteral("saturation")).toReal();
+    params.radius = map.value(QStringLiteral("radius")).toReal();
+    params.frameRect = map.value(QStringLiteral("frameRect")).toRectF();
+    const QVariantList rects = map.value(QStringLiteral("regionRects")).toList();
+    params.regionRects.reserve(rects.size());
+    for (const QVariant &value : rects) {
+        const QVariantMap rect = value.toMap();
+        const QRectF r(rect.value(QStringLiteral("x")).toReal(),
+                       rect.value(QStringLiteral("y")).toReal(),
+                       rect.value(QStringLiteral("width")).toReal(),
+                       rect.value(QStringLiteral("height")).toReal());
+        if (r.width() > 0 && r.height() > 0
+            && qIsFinite(r.x()) && qIsFinite(r.y())
+            && qIsFinite(r.width()) && qIsFinite(r.height())) {
+            params.regionRects.append(r);
+        }
+    }
+    if (params.regionRects.size() > 64) {
+        // Keep the shader's fixed region array bounded; callers normally cap
+        // protocol regions before reaching QML. Disable the fast path so the
+        // legacy mask path handles pathological input.
+        params.active = false;
+    }
+    return params;
+}
+
+QVariantMap WRenderBufferBlitter::vulkanBlurConfig() const
+{
+    W_DC(WRenderBufferBlitter);
+    return d->vulkanBlurConfig;
+}
+
+void WRenderBufferBlitter::setVulkanBlurConfig(const QVariantMap &config)
+{
+    W_D(WRenderBufferBlitter);
+    if (d->vulkanBlurConfig == config)
+        return;
+    d->vulkanBlurConfig = config;
+    d->vulkanBlurParams = parseVulkanBlurParams(config);
+    update();
+    Q_EMIT vulkanBlurConfigChanged();
+}
+
 void WRenderBufferBlitter::invalidateSceneGraph()
 {
     W_D(WRenderBufferBlitter);
@@ -287,6 +343,7 @@ QSGNode *WRenderBufferBlitter::updatePaintNode(QSGNode *oldNode, [[maybe_unused]
     if (Q_LIKELY(node)) {
         node->resize(size());
         node->setDamageExpansion(d->damageExpansion);
+        node->setVulkanBlurParams(d->vulkanBlurParams);
         return node;
     }
 
@@ -297,9 +354,10 @@ QSGNode *WRenderBufferBlitter::updatePaintNode(QSGNode *oldNode, [[maybe_unused]
     }
 
     node->setContentItem(d->container);
-    node->setTextureChangedCallback(onTextureChanged, d);
+    node->setTextureChangedCallback(onTextureChanged, d, this);
     node->resize(size());
     node->setDamageExpansion(d->damageExpansion);
+    node->setVulkanBlurParams(d->vulkanBlurParams);
     onTextureChanged(node, d);
 
     return node;

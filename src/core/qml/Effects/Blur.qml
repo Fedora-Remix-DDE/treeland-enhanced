@@ -32,6 +32,25 @@ Item {
     // Geometric slope cap fed to the glass shader (refractionMaxTan) and to
     // damageExpansion below. Single source so the two can never desync.
     property real refractionMaxTan: 3.3
+
+    // Vulkan traditional blur is rendered by Waylib's built-in QRhi pyramid
+    // instead of a QML MultiEffect layer chain. The config is forwarded to
+    // RenderBufferBlitter; GLES2 and Liquid Glass keep the existing QML path.
+    readonly property bool useVulkanFastBlur:
+        GraphicsInfo.api === GraphicsInfo.Vulkan && !glassEnabled
+    readonly property var vulkanBlurConfig: ({
+        "active": useVulkanFastBlur,
+        "blurEnabled": blurEnabled,
+        "blurAmount": blurAmount,
+        "blurMax": blurMax,
+        "blurMultiplier": multiplier,
+        "saturation": 0.2,
+        "radius": radiusEnabled ? radius : 0,
+        "frameRect": Qt.rect(frameRect.x, frameRect.y,
+                             frameRect.width, frameRect.height),
+        "regionRects": []
+    })
+
     readonly property Item content: blitterLoader.item?.content ?? null
     property alias offscreen: root.contentOffscreen
     // Child items render as an overlay above the blur/glass layer and persist when the blitter unloads.
@@ -53,6 +72,7 @@ Item {
             // root.contentOffscreen); setting it false paints the raw unblurred
             // texture over the effect output.
             smooth: true
+            vulkanBlurConfig: root.vulkanBlurConfig
             // Worst-case backdrop margin: the full MultiEffect pyramid radius at
             // blur 1.0 (blurMax scaled by blurMultiplier) plus the Liquid Glass
             // refraction reach min(bezel * 0.85, thickness * 0.75), capped at 48px
@@ -75,8 +95,18 @@ Item {
             Loader {
                 id: contentLoader
                 anchors.fill: parent
-                sourceComponent: root.glassEnabled ? glassComponent : blurComponent
+                sourceComponent: root.glassEnabled
+                                 ? glassComponent
+                                 : (root.useVulkanFastBlur ? emptyBlurComponent
+                                                           : blurComponent)
                 visible: !root.contentOffscreen
+            }
+
+            Component {
+                id: emptyBlurComponent
+                Item {
+                    objectName: "vulkanBlurPlaceholder"
+                }
             }
 
             Component {

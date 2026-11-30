@@ -18,6 +18,7 @@ public:
     void setOwnedBuffer(WBufferDropPtr buffer);
     void setProxy(WSGTextureProvider *proxy);
 
+    bool hasTexture() const override;
     QSGTexture *texture() const override;
     wlr_texture *qwTexture() const override;
     wlr_buffer *wlrBuffer() const override;

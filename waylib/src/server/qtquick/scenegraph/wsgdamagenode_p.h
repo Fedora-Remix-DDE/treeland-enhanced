@@ -19,6 +19,8 @@
 #include <QTransform>
 #include <QVarLengthArray>
 
+class QSGNode;
+
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
 class WSGDamageNode;
@@ -27,6 +29,12 @@ class WSGDamageTransformNode;
 class WSGDamageClipNode;
 class WSGDamageGeometryNode;
 class WSGDamageBackdropNode;
+
+struct WSGBackdropSample
+{
+    QRect rect;
+    const WSGDamageBackdropNode *node = nullptr;
+};
 // Scene-graph node used for GUI damage precomputation.
 //
 // Tree shape matches QSG: first child is behind later siblings; a node's own
@@ -329,15 +337,16 @@ protected:
     // AABB this node's subtree contributes to its parent's local space.
     QRect parentSpaceBounds() const;
     void clearBehindDamageRecursive();
-    // @p backdropSamples is TEMPORARY: when given, the walk collects the sample
-    // rects of the visible backdrops so the renderer can repaint whole samples
-    // before a blit copies them. A future backdrop pass is expected to drop it.
+    // When given, the walk collects the visible backdrop samples together
+    // with the owning backdrop node. The renderer uses the node state to tell
+    // whether a cached snapshot is still valid before repainting a whole
+    // sample.
     void computeWorldVisibility(WPixmanRegion &worldFrontOpaque,
                                 WPixmanRegion &worldFrontBackdrop,
-                                QList<QRect> *backdropSamples = nullptr);
+                                QList<WSGBackdropSample> *backdropSamples = nullptr);
     void computeWorldVisibilityImpl(WPixmanRegion &worldFrontOpaque,
                                     WPixmanRegion &worldFrontBackdrop,
-                                    QList<QRect> *backdropSamples);
+                                    QList<WSGBackdropSample> *backdropSamples);
     void resetWorldVisibleRecursive();
     void invalidateCommittedStateRecursive();
     void commitState();
@@ -521,10 +530,21 @@ public:
     {
         return m_recopyExpansion;
     }
+
+    quint64 sampleRevision() const { return m_sampleRevision; }
+
+    // Scene-graph render node this damage node mirrors. Only used to query
+    // whether its cached backdrop snapshot still matches this revision.
+    void setRenderNode(QSGNode *node) { m_renderNode = node; }
+    QSGNode *renderNode() const { return m_renderNode; }
+
 private:
+    friend class WSGDamageNode;
     friend class WSGDamageTracker;
     friend class WSGDamageNodeTestAccess;
     QMargins m_recopyExpansion;
+    quint64 m_sampleRevision = 0;
+    QSGNode *m_renderNode = nullptr;
 };
 
 class WSGDamageNodeTestAccess

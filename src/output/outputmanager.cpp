@@ -133,25 +133,79 @@ bool applySavedOutputState(Output *output,
         return false;
 
     auto *native = output->output();
+    const bool vulkanDrm = OutputSyncPolicy::isVulkanDrmOutput(native->handle());
     qCInfo(lcTlOutput) << (commitImmediately ? "Enabling output with saved config"
                                              : "Restoring output")
                        << native->name()
                        << "mode" << QSize(width, height) << "@" << refresh
                        << "scale" << scale << "transform" << transform;
 
-    if (commitImmediately) {
-        WOutputStateGuard state;
-        populateOutputState(native,
-                            state.get(),
-                            width,
-                            height,
-                            refresh,
-                            transform,
-                            scale,
-                            adaptiveSync);
-        if (!wlr_output_commit_state(native->handle(), state.get()))
-            return false;
+    bool effectiveAdaptiveSync = adaptiveSync;
+    if (vulkanDrm) {
+        auto populate = [&](wlr_output_state *state, bool enabled) {
+            populateOutputState(native,
+                                state,
+                                width,
+                                height,
+                                refresh,
+                                transform,
+                                scale,
+                                enabled);
+        };
+        if (commitImmediately) {
+            const bool committed = OutputSyncPolicy::commitWithAdaptiveSyncFallback(
+                adaptiveSync,
+                [&](bool enabled) {
+                    WOutputStateGuard probe;
+                    populate(probe.get(), enabled);
+                    return native->testState(probe.get());
+                },
+                [&](bool enabled) {
+                    WOutputStateGuard state;
+                    populate(state.get(), enabled);
+                    return wlr_output_commit_state(native->handle(), state.get());
+                },
+                &effectiveAdaptiveSync);
+            if (adaptiveSync && !effectiveAdaptiveSync && committed) {
+                qCWarning(lcTlOutput)
+                    << "Adaptive sync unavailable while enabling" << native->name()
+                    << "- retried with the same mode and adaptive sync disabled";
+            }
+            if (!committed)
+                return false;
+        } else {
+            const bool ok = OutputSyncPolicy::chooseAdaptiveSync(
+                adaptiveSync,
+                [&](bool enabled) {
+                    WOutputStateGuard probe;
+                    populate(probe.get(), enabled);
+                    return native->testState(probe.get());
+                },
+                &effectiveAdaptiveSync);
+            if (!ok)
+                return false;
+            if (adaptiveSync && !effectiveAdaptiveSync) {
+                qCWarning(lcTlOutput)
+                    << "Adaptive sync unavailable while restoring" << native->name()
+                    << "- keeping the saved mode with adaptive sync disabled";
+            }
+        }
+    }
 
+    if (commitImmediately) {
+        if (!vulkanDrm) {
+            WOutputStateGuard state;
+            populateOutputState(native,
+                                state.get(),
+                                width,
+                                height,
+                                refresh,
+                                transform,
+                                scale,
+                                adaptiveSync);
+            if (!wlr_output_commit_state(native->handle(), state.get()))
+                return false;
+        }
         output->applyPendingGeometry();
         native->setProperty("_Enabled", true);
         return true;
@@ -165,7 +219,7 @@ bool applySavedOutputState(Output *output,
                         refresh,
                         transform,
                         scale,
-                        adaptiveSync);
+                        effectiveAdaptiveSync);
     if (!output->setExtraState(extra))
         return false;
 
@@ -1117,6 +1171,8 @@ Output *OutputManager::createNormalOutput(WAYLIB_SERVER_NAMESPACE::WOutput *outp
     // is a configuration change. The native enabled flag is not: DPMS flips it
     // without taking the output out of the desktop.
     connect(result, &Output::activeChanged, this, &OutputManager::configurationChanged);
+    // NVIDIA keeps the cursor composited through the QML canvas on every
+    // renderer, including the Vulkan one, instead of using the DRM cursor plane.
     auto *platform = WaylandServer::instance()->graphicsPlatform();
     if (platform && platform->isNvidia()) {
         result->outputItem()->setProperty("forceSoftwareCursor", true);
@@ -1293,7 +1349,22 @@ bool OutputManager::testOutputState(const WAYLIB_SERVER_NAMESPACE::WOutputState 
             newState.get(), static_cast<wl_output_transform>(state.transform));
         wlr_output_state_set_scale(newState.get(), state.scale);
     }
-    return wlr_output_test_state(state.output->handle(), newState.get());
+    return state.output->testState(newState.get());
+}
+
+std::optional<bool> OutputManager::vulkanAdaptiveSyncCandidate(Output *output) const
+{
+    if (!output || !output->output())
+        return std::nullopt;
+    auto *native = output->output();
+    if (!OutputSyncPolicy::isVulkanDrmOutput(native->handle()))
+        return std::nullopt;
+
+    auto *outputConfig = output->config();
+    const auto policy = OutputSyncPolicy::parsePolicy(
+        configurationReady(outputConfig) ? outputConfig->vulkanAdaptiveSyncPolicy() : QString());
+    return OutputSyncPolicy::wantsAdaptiveSync(policy,
+                                               native->handle()->adaptive_sync_supported);
 }
 
 QList<SurfaceWrapper *> OutputManager::workspaceSurfaces(Output *filterOutput) const
@@ -1343,8 +1414,12 @@ void OutputManager::saveCurrentConfig(Output *output)
     outputConfig->setRefresh(currentMode->refresh);
     outputConfig->setTransform(wlrOutput->transform);
     outputConfig->setScale(wlrOutput->scale);
-    outputConfig->setAdaptiveSyncEnabled(
-        wlrOutput->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED);
+    // Vulkan's automatic result must never leak into the legacy key read by
+    // GLES2. Non-DRM and non-Vulkan outputs keep the original persistence.
+    if (!OutputSyncPolicy::isVulkanDrmOutput(wlrOutput)) {
+        outputConfig->setAdaptiveSyncEnabled(
+            wlrOutput->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED);
+    }
 
     if (auto *layout = output->output()->layout()) {
         if (auto *layoutOutput = wlr_output_layout_get(layout->handle(), wlrOutput)) {
@@ -1427,6 +1502,8 @@ void OutputManager::restoreOutputConfig(WAYLIB_SERVER_NAMESPACE::WOutput *output
     // never-driven case can have the hardware already lit, and that one still has to
     // commit here rather than a frame later.
     const bool needsInitialEnable = !output->isEnabled() || !output->property("_Enabled").toBool();
+    const bool adaptiveSyncCandidate =
+        vulkanAdaptiveSyncCandidate(outputObject).value_or(config->adaptiveSyncEnabled());
     const QPoint targetPos(static_cast<int>(config->x()), static_cast<int>(config->y()));
     if (auto *layout = m_rootContainer->outputLayout()) {
         layout->move(output, targetPos);
@@ -1438,7 +1515,7 @@ void OutputManager::restoreOutputConfig(WAYLIB_SERVER_NAMESPACE::WOutput *output
                                    refresh,
                                    transform,
                                    scale,
-                                   config->adaptiveSyncEnabled(),
+                                   adaptiveSyncCandidate,
                                    true)) {
             qCWarning(lcTlOutput)
                 << "Failed to enable output with saved config, falling back to default mode"
@@ -1458,7 +1535,7 @@ void OutputManager::restoreOutputConfig(WAYLIB_SERVER_NAMESPACE::WOutput *output
                                    refresh,
                                    transform,
                                    scale,
-                                   config->adaptiveSyncEnabled(),
+                                   adaptiveSyncCandidate,
                                    false)) {
             qCCritical(lcTlCore) << "commit failed on output" << output->name();
             return;
@@ -2062,13 +2139,15 @@ void OutputManager::restoreExtensionOutput(Output *outputObject)
         layout->move(output, position);
     }
 
+    const bool adaptiveSyncCandidate =
+        vulkanAdaptiveSyncCandidate(outputObject).value_or(config->adaptiveSyncEnabled());
     if (!applySavedOutputState(outputObject,
                                width,
                                height,
                                refresh,
                                transform,
                                scale,
-                               config->adaptiveSyncEnabled(),
+                               adaptiveSyncCandidate,
                                false)) {
         qCCritical(lcTlOutput) << "Failed to restore extension state for"
                                << output->name();
@@ -2222,7 +2301,61 @@ void OutputManager::testOrApplyConfiguration(WOutputManagerV1 *protocol,
     // multi-head test+commit once waylib exposes an equivalent of
     // wlr_output_swapchain_manager_prepare()/wlr_backend_commit(), mirroring
     // sway's apply_resolved_output_configs().
+    QHash<WOutput *, OutputSyncPolicy::Policy> explicitAdaptiveSyncPolicies;
+    QSet<WOutput *> resolvedStates;
+    for (auto &state : states) {
+        Output *outputObject = state.output ? outputFor(state.output) : nullptr;
+        auto *native = state.output ? state.output->handle() : nullptr;
+        if (!state.enabled || !outputObject || !native
+            || !OutputSyncPolicy::isVulkanDrmOutput(native)) {
+            continue;
+        }
+
+        auto *outputConfig = outputObject->config();
+        const auto storedPolicy = OutputSyncPolicy::parsePolicy(
+            configurationReady(outputConfig) ? outputConfig->vulkanAdaptiveSyncPolicy()
+                                             : QString());
+        const bool previousEffective =
+            native->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED;
+        bool explicitChange = false;
+        const auto policy = OutputSyncPolicy::policyForRequest(storedPolicy,
+                                                               state.adaptiveSyncEnabled,
+                                                               previousEffective,
+                                                               &explicitChange);
+        const bool candidate =
+            OutputSyncPolicy::wantsAdaptiveSync(policy, native->adaptive_sync_supported);
+        bool effective = false;
+        const bool testOk = OutputSyncPolicy::chooseAdaptiveSync(
+            candidate,
+            [this, &state](bool enabled) {
+                WOutputState probe = state;
+                probe.adaptiveSyncEnabled = enabled;
+                return testOutputState(probe);
+            },
+            &effective);
+        if (!testOk) {
+            if (!onlyTest) {
+                qCWarning(lcTlOutput)
+                    << "Rejecting output configuration; pre-apply test failed for output"
+                    << state.output->name();
+            }
+            protocol->sendResult(config, false);
+            return;
+        }
+        if (candidate && !effective) {
+            qCWarning(lcTlOutput)
+                << "Adaptive sync test failed for output" << state.output->name()
+                << "- applying the requested mode with adaptive sync disabled";
+        }
+        if (explicitChange)
+            explicitAdaptiveSyncPolicies.insert(state.output, policy);
+        state.adaptiveSyncEnabled = effective;
+        resolvedStates.insert(state.output);
+    }
+
     for (const auto &state : std::as_const(states)) {
+        if (resolvedStates.contains(state.output))
+            continue;
         if (!testOutputState(state)) {
             qCWarning(lcTlOutput)
                 << "Rejecting output configuration; pre-apply test failed for output"
@@ -2235,6 +2368,7 @@ void OutputManager::testOrApplyConfiguration(WOutputManagerV1 *protocol,
     m_pendingOutputConfig.config = config;
     m_pendingOutputConfig.protocol = protocol;
     m_pendingOutputConfig.owner = m_session;
+    m_pendingOutputConfig.explicitAdaptiveSyncPolicies = std::move(explicitAdaptiveSyncPolicies);
 
     // In copy mode a mirror head follows its source and is not an independent
     // extension output: changing the source resolution or any per-head setting
@@ -2639,7 +2773,18 @@ void OutputManager::answerPendingConfiguration(bool ok)
             }
             outputConfig->setTransform(static_cast<int>(state.transform));
             outputConfig->setScale(state.scale);
-            outputConfig->setAdaptiveSyncEnabled(state.adaptiveSyncEnabled);
+            if (OutputSyncPolicy::isVulkanDrmOutput(state.output->handle())) {
+                // Vulkan automatic results never touch the legacy GLES2 key.
+                // Only an explicit output-management change persists a policy.
+                const auto explicitPolicy =
+                    m_pendingOutputConfig.explicitAdaptiveSyncPolicies.constFind(state.output);
+                if (explicitPolicy != m_pendingOutputConfig.explicitAdaptiveSyncPolicies.cend()) {
+                    outputConfig->setVulkanAdaptiveSyncPolicy(
+                        OutputSyncPolicy::policyToString(explicitPolicy.value()));
+                }
+            } else {
+                outputConfig->setAdaptiveSyncEnabled(state.adaptiveSyncEnabled);
+            }
         }
     }
 

@@ -12,7 +12,7 @@ set(WAYLIB_INCLUDE_INSTALL_DIR
 if(Qt6_VERSION VERSION_GREATER_EQUAL 6.10)
     find_package(Qt6 REQUIRED COMPONENTS GuiPrivate QuickPrivate)
 endif()
-find_package(Qt6 COMPONENTS Core Gui Quick REQUIRED)
+find_package(Qt6 COMPONENTS Core Gui Quick ShaderTools REQUIRED)
 
 qt_standard_project_setup(REQUIRES 6.8)
 
@@ -60,6 +60,15 @@ pkg_search_module(PIXMAN REQUIRED IMPORTED_TARGET pixman-1)
 pkg_search_module(XKBCOMMON REQUIRED IMPORTED_TARGET xkbcommon)
 pkg_search_module(XCB REQUIRED IMPORTED_TARGET xcb)
 pkg_search_module(EGL REQUIRED IMPORTED_TARGET egl)
+
+# WLR_HAVE_VULKAN_RENDERER comes from the wlroots_features set that
+# dde-wlroots.pc exports (see the block above) or from the parent project when
+# dde-wlroots is built in-tree. The Vulkan headers are pulled in by
+# <wlr_all.h> through <wlr/render/vulkan.h>, so the loader must be linkable
+# whenever the renderer is compiled in.
+if(WLR_HAVE_VULKAN_RENDERER)
+    find_package(Vulkan REQUIRED)
+endif()
 
 find_package(TreelandProtocols REQUIRED)
 
@@ -193,6 +202,7 @@ set(SOURCES
     utils/wcursorimage.cpp
     utils/wextimagecapturesourcev1impl.cpp
     utils/wbufferdumper.cpp
+    utils/wvulkantrace.cpp
 
     platformplugin/qwlrootsintegration.cpp
     platformplugin/qwlrootscreen.cpp
@@ -225,6 +235,8 @@ set(SOURCES
     protocols/wrelativepointermanagerv1.cpp
     protocols/woutputmanagerv1.cpp
     protocols/wextworkspacemanagerv1.cpp
+    protocols/wlinuxdmabufv1.cpp
+    protocols/wpresentation.cpp
     protocols/wextforeigntoplevellistv1.cpp
     protocols/wxdgdialogmanagerv1.cpp
     protocols/wsecuritycontextmanager.cpp
@@ -342,6 +354,10 @@ set(HEADERS
     protocols/WRelativePointerManagerV1
     protocols/woutputmanagerv1.h
     protocols/WOutputManagerV1
+    protocols/wlinuxdmabufv1.h
+    protocols/WLinuxDmabufV1
+    protocols/wpresentation.h
+    protocols/WPresentation
     protocols/wlayershell.h
     protocols/WLayerShell
     protocols/wextworkspacemanagerv1.h
@@ -358,6 +374,7 @@ set(HEADERS
 )
 
 set(PRIVATE_HEADERS
+    utils/private/wvulkantrace_p.h
     platformplugin/qwlrootsintegration.h
     platformplugin/qwlrootscreen.h
     platformplugin/qwlrootswindow.h
@@ -381,6 +398,8 @@ set(PRIVATE_HEADERS
     qtquick/private/wsurfaceitem_p.h
     qtquick/private/wregionhighlightitem_p.h
     qtquick/scenegraph/wsgbatchrenderer_p.h
+    qtquick/scenegraph/wsgdamage_p.h
+    qtquick/scenegraph/wsgdrawcallback_p.h
     qtquick/scenegraph/wsgrhivisualizer_p.h
     qtquick/scenegraph/wsgcontext_p.h
     qtquick/scenegraph/wsgimagenode_p.h
@@ -425,6 +444,26 @@ target_compile_definitions(${TARGET} PUBLIC
     $<$<BOOL:${DISABLE_XWAYLAND}>:DISABLE_XWAYLAND>
 )
 add_library(Waylib::WaylibServer ALIAS ${TARGET})
+
+# Vulkan-only backdrop blur pipeline (QRhi offscreen pyramid + SDF mask).
+qt_add_shaders(${TARGET} "waylib_backdrop_blur_shaders"
+    PRECOMPILE
+    OPTIMIZED
+    NOGLSL
+    NOHLSL
+    NOMSL
+    PREFIX
+        "/waylib/shaders"
+    BASE
+        ${CMAKE_CURRENT_SOURCE_DIR}/shaders
+    FILES
+        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/backdrop_blur_downsample.vert
+        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/backdrop_blur_downsample.frag
+        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/backdrop_blur_final.vert
+        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/backdrop_blur_final.frag
+        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/backdrop_blur_composite.vert
+        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/backdrop_blur_composite.frag
+)
 
 waylib_generate_qtwayland_server_protocol(${TARGET}
     PROTOCOL ${TREELAND_PROTOCOLS_DATA_DIR}/treeland-remote-subsurface-unstable-v1.xml
@@ -485,6 +524,13 @@ target_link_libraries(${TARGET}
         PkgConfig::XCB
         PkgConfig::EGL
 )
+
+if(WLR_HAVE_VULKAN_RENDERER)
+    target_link_libraries(${TARGET}
+        PRIVATE
+        Vulkan::Vulkan
+    )
+endif()
 
 target_link_libraries(${TARGET}
     PUBLIC

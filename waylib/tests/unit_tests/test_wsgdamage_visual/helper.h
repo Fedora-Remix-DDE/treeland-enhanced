@@ -42,6 +42,7 @@ class VisualHelper : public QObject
 
 public:
     explicit VisualHelper(QObject *parent = nullptr);
+    ~VisualHelper() override;
 
     void initProtocols(WOutputRenderWindow *window, QQmlEngine *qmlEngine);
     wlr_renderer *renderer() const { return m_renderer; }

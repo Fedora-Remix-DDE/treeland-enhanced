@@ -11,6 +11,8 @@
 
 #include <wsgviewport_p.h>
 
+class QQuickWindow;
+
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
 class WAYLIB_SERVER_EXPORT WSwapchainBufferRenderer : public WBufferRenderer
@@ -43,6 +45,8 @@ public:
 
 protected:
     static const wlr_drm_format *pickFormat(wlr_renderer *renderer, uint32_t format);
+    static void retireSwapchain(QQuickWindow *window, wlr_swapchain *swapchain);
+    void retireSwapchain(wlr_swapchain *swapchain);
     virtual wlr_swapchain *swapchain() const = 0;
     virtual bool configureSwapchain(const QSize &size, uint32_t format, RenderFlags flags) = 0;
 

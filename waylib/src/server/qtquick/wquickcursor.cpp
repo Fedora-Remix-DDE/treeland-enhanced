@@ -137,9 +137,14 @@ void WQuickCursorPrivate::cleanTextureProvider()
             QObject *m_object;
         };
 
-        // Delay clean the textures on the next render after.
-        window->scheduleRenderJob(new WQuickCursorCleanupJob(textureProvider),
-                                  QQuickWindow::AfterRenderingStage);
+        // Delay clean the textures on the next render after. During item/window
+        // teardown the window pointer may already be gone; delete directly then.
+        if (window) {
+            window->scheduleRenderJob(new WQuickCursorCleanupJob(textureProvider),
+                                      QQuickWindow::AfterRenderingStage);
+        } else {
+            delete textureProvider;
+        }
         textureProvider = nullptr;
     }
 }
@@ -174,6 +179,11 @@ void WQuickCursorPrivate::setSurface(WSurface *surface)
         if (q->isVisible())
             enterOutput(output);
     } else {
+        // The image cursor path uses the provider's own texture. Drop any
+        // proxy from a previous client cursor surface so texture()/hasTexture()
+        // cannot keep forwarding to a stale or not-yet-committed surface.
+        if (textureProvider)
+            textureProvider->setProxy(nullptr);
         if (cursorSurfaceItem) {
             leaveOutput(output);
             // The item stays connected to its surface until the event loop
@@ -423,14 +433,28 @@ void WQuickCursor::setSourceSize(const QSize &size)
         QMetaObject::invokeMethod(this, "updateXCursorManager", Qt::QueuedConnection);
 }
 
+bool WQuickCursor::directLayerRendering() const
+{
+    return QQuickWindow::graphicsApi() == QSGRendererInterface::Vulkan;
+}
+
 QPointF WQuickCursor::hotSpot() const
 {
     W_DC(WQuickCursor);
 
+    // Scale the surface/image-space hotspot to the item's size. A client
+    // cursor surface that has been set without a committed buffer has a zero
+    // implicit size, so both operands can be zero: dividing yields NaN, which
+    // then propagates into the cursor layer geometry (an all-NaN rect) and
+    // aborts the compositor. An unset or empty cursor must report (0, 0).
     if (d->cursorSurfaceItem) {
-        return QPointF(d->hotSpot) * (width() / d->cursorSurfaceItem->implicitWidth());
-    } else if (d->cursorImage && !d->cursorImage->image().isNull()) {
-        return QPointF(d->hotSpot) * (width() / d->cursorImage->image().width());
+        const qreal implicitWidth = d->cursorSurfaceItem->implicitWidth();
+        if (implicitWidth > 0)
+            return QPointF(d->hotSpot) * (width() / implicitWidth);
+    } else if (d->cursorImage) {
+        const QImage image = d->cursorImage->image();
+        if (!image.isNull() && image.width() > 0)
+            return QPointF(d->hotSpot) * (width() / image.width());
     }
 
     return {};

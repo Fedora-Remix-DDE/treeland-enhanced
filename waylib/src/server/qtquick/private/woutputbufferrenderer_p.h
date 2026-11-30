@@ -13,6 +13,7 @@ class WAYLIB_SERVER_EXPORT WOutputBufferRenderer : public WSwapchainBufferRender
 
 public:
     using WSwapchainBufferRenderer::WSwapchainBufferRenderer;
+    ~WOutputBufferRenderer() override;
 
 private:
     wlr_swapchain *swapchain() const override { return m_swapchain.get(); }

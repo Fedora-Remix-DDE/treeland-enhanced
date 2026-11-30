@@ -8,11 +8,13 @@
 #include <QPoint>
 #include <QList>
 #include <QMap>
+#include <QHash>
 #include <QSet>
 #include <QString>
 #include <QStringList>
 
 #include "modules/output-group/outputgroupmanagerinterfacev1.h"
+#include "output/outputsyncpolicy.h"
 
 #include <woutputmanagerv1.h>
 #include <woutputhelper.h>
@@ -176,6 +178,10 @@ private:
     // applying anything. Returns false when the state cannot be built or the
     // backend rejects it.
     bool testOutputState(const WAYLIB_SERVER_NAMESPACE::WOutputState &state) const;
+    // Vulkan-only automatic adaptive sync candidate for a physical DRM output.
+    // Returns nullopt for GLES2/Pixman and non-DRM outputs that keep the legacy
+    // adaptiveSyncEnabled path.
+    std::optional<bool> vulkanAdaptiveSyncCandidate(Output *output) const;
     void moveSurfaces(const QList<SurfaceWrapper *> &surfaces,
                       Output *targetOutput,
                       Output *sourceOutput);
@@ -270,6 +276,11 @@ private:
         // rewritten (new mode/scale/transform/adaptive-sync) but the position
         // stays untouched because a mirror is not in the layout.
         QSet<WAYLIB_SERVER_NAMESPACE::WOutput *> statelessMirrors;
+        // Vulkan physical DRM outputs whose output-management request changed
+        // adaptive sync relative to the previous effective state. Persisted
+        // only after the whole transaction commits.
+        QHash<WAYLIB_SERVER_NAMESPACE::WOutput *, OutputSyncPolicy::Policy>
+            explicitAdaptiveSyncPolicies;
         int pendingCommits = 0;
         bool allSuccess = true;
         std::optional<PlacementInhibitor> placementInhibitor;

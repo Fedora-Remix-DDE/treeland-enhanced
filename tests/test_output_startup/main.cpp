@@ -632,6 +632,35 @@ private Q_SLOTS:
                  "non-selected mirror was transiently added to the output layout");
     }
 
+    void outputConfigSeparatesVulkanPolicyKey()
+    {
+        auto *server = WaylandServer::instance();
+        auto *outputManager = server ? server->outputHardware() : nullptr;
+        auto *configManager = DConfigManager::instance();
+        QVERIFY(server && outputManager && configManager);
+
+        Output *out1 = outputManager->findOutputByUuid(QString::fromLatin1(kUuid1));
+        QVERIFY(out1 && out1->output());
+        auto *cfg = configManager->outputConfig(out1->getOutputId());
+        QVERIFY(waitForConfigReady(cfg));
+        const auto resetConfig = qScopeGuard([cfg] {
+            cfg->setVulkanAdaptiveSyncPolicy(QStringLiteral("auto"));
+            cfg->setAdaptiveSyncEnabled(false);
+            flushConfig(cfg);
+        });
+
+        QCOMPARE(cfg->vulkanAdaptiveSyncPolicy(), QStringLiteral("auto"));
+        QVERIFY(!cfg->adaptiveSyncEnabled());
+        cfg->setVulkanAdaptiveSyncPolicy(QStringLiteral("disabled"));
+        flushConfig(cfg);
+        QCOMPARE(cfg->vulkanAdaptiveSyncPolicy(), QStringLiteral("disabled"));
+        QVERIFY(!cfg->adaptiveSyncEnabled());
+        cfg->setAdaptiveSyncEnabled(true);
+        flushConfig(cfg);
+        QVERIFY(cfg->adaptiveSyncEnabled());
+        QCOMPARE(cfg->vulkanAdaptiveSyncPolicy(), QStringLiteral("disabled"));
+    }
+
     void hotplugPromotedSourceDemotesPreviousSource()
     {
         auto *server = WaylandServer::instance();

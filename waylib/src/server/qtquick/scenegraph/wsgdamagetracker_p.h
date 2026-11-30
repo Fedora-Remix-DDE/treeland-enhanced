@@ -35,14 +35,18 @@ public:
     // be expressed as scene damage, so it has to wake the outputs directly.
     void markViewportsFull();
 
-    // TEMPORARY: rects (scene coordinates) of every backdrop that is visible
-    // this frame. A blitter copies the whole item region it draws out of the
-    // framebuffer, so a renderer about to paint inside one has to repaint the
-    // whole rect first, even where the content is unchanged. Kept as plain
-    // rects: the renderer only needs to hit-test and grow its redraw region.
+    // Visible backdrop sample rects in scene coordinates. Kept as plain rects
+    // for diagnostics/tests and the non-Vulkan legacy path.
     const QList<QRect> &visibleBackdropSamples() const
     {
         return m_backdropSamples;
+    }
+
+    // Same samples with their owning damage node, used by the Vulkan renderer
+    // to check whether a cached snapshot still matches the current revision.
+    const QList<WSGBackdropSample> &visibleBackdropSampleRecords() const
+    {
+        return m_backdropSampleRecords;
     }
 
 private:
@@ -51,6 +55,7 @@ private:
     WSGDamageNode *m_root = nullptr;
     WPixmanRegion m_damage;
     QList<QRect> m_backdropSamples;
+    QList<WSGBackdropSample> m_backdropSampleRecords;
     QList<std::weak_ptr<WSGViewport>> m_viewports;
 };
 

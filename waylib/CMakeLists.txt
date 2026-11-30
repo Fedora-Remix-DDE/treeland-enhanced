@@ -29,10 +29,7 @@ option(TREELAND_INSTALL_DEV "Install development files (headers, CMake config, p
 # dde-wlroots in-tree instead of requiring the installed dde-wlroots-dev.
 option(TREELAND_FETCH_DDE_WLROOTS "Fetch and build dde-wlroots via FetchContent instead of requiring the installed dde-wlroots-dev package" OFF)
 
-find_package(Qt6 COMPONENTS Core Gui Quick REQUIRED)
-if(Qt6_VERSION VERSION_GREATER_EQUAL 6.10)
-    find_package(Qt6 REQUIRED COMPONENTS GuiPrivate QuickPrivate)
-endif()
+find_package(Qt6 6.12 REQUIRED COMPONENTS Core Gui GuiPrivate Quick QuickPrivate)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/WaylandScannerHelpers.cmake)
 
 if(TREELAND_FETCH_DDE_WLROOTS AND NOT TARGET Wlroots::wlroots)

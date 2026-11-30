@@ -10,7 +10,8 @@
 
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
-bool WCursorBufferRenderer::prepareSoftwareCapture(WOutput *output, const QSize &size)
+bool WCursorBufferRenderer::prepareSoftwareCapture(WOutput *output, const QSize &size,
+                                                   WCursorBufferRenderer *renderer)
 {
     auto *format = pickFormat(output->renderer(), DRM_FORMAT_ARGB8888);
     if (!format) {
@@ -31,8 +32,28 @@ bool WCursorBufferRenderer::prepareSoftwareCapture(WOutput *output, const QSize 
         return false;
     }
 
-    wlr_swapchain_destroy(chain);
+    auto *old = chain;
     chain = replacement;
+    if (renderer)
+        renderer->retireSwapchain(old);
+    else
+        retireSwapchain(output->attachedWindow(), old);
+
+    return true;
+}
+
+bool WCursorBufferRenderer::configureCursorSwapchain(WOutput *output, const QSize &size,
+                                                     uint32_t format, WCursorBufferRenderer *renderer)
+{
+    auto &chain = output->handle()->cursor_swapchain;
+    wlr_swapchain *replaced = nullptr;
+    if (!output->configureCursorSwapchain(size, format, &chain, &replaced))
+        return false;
+
+    if (renderer)
+        renderer->retireSwapchain(replaced);
+    else
+        retireSwapchain(output->attachedWindow(), replaced);
 
     return true;
 }
@@ -44,7 +65,7 @@ wlr_swapchain *WCursorBufferRenderer::swapchain() const
 
 bool WCursorBufferRenderer::configureSwapchain(const QSize &size, uint32_t format, RenderFlags)
 {
-    return output()->configureCursorSwapchain(size, format, &output()->handle()->cursor_swapchain);
+    return configureCursorSwapchain(output(), size, format, this);
 }
 
 WAYLIB_SERVER_END_NAMESPACE

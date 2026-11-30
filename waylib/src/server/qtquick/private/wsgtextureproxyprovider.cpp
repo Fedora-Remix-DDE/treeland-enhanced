@@ -27,6 +27,11 @@ void WSGTextureProxyProvider::setProxy(WSGTextureProvider *proxy)
     Q_EMIT textureChanged();
 }
 
+bool WSGTextureProxyProvider::hasTexture() const
+{
+    return m_proxy ? m_proxy->hasTexture() : WSGTextureProvider::hasTexture();
+}
+
 QSGTexture *WSGTextureProxyProvider::texture() const
 {
     return m_proxy ? m_proxy->texture() : WSGTextureProvider::texture();
