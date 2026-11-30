@@ -861,9 +861,12 @@ void ShellHandler::ensureXwaylandWrapper(WXWaylandSurface *surface, const QStrin
 
         updateWrapperContainer(wrapperGuard, surfaceGuard->parentSurface());
 
-        if (!surfaceGuard->isBypassManager()) {
-            if (auto *parent = surfaceGuard->parentXWaylandSurface())
-                surfaceGuard->restack(parent, WXWaylandSurface::XCB_STACK_MODE_ABOVE);
+        if (surfaceGuard && wrapperGuard && wrapperGuard->shellSurface() == surfaceGuard
+            && !surfaceGuard->isBypassManager()) {
+            if (surfaceGuard->isBelow())
+                wrapperGuard->updateXWaylandStackingState();
+            else if (surfaceGuard->parentXWaylandSurface())
+                wrapperGuard->raiseXWaylandStacking();
         }
     };
     QObject::connect(surface,
@@ -874,7 +877,13 @@ void ShellHandler::ensureXwaylandWrapper(WXWaylandSurface *surface, const QStrin
                      &WXWaylandSurface::windowTypesChanged,
                      wrapper,
                      updateSurfaceWithParentContainer);
+    QObject::connect(surface,
+                     &WXWaylandSurface::bypassManagerChanged,
+                     wrapper,
+                     updateSurfaceWithParentContainer);
     updateSurfaceWithParentContainer();
+    if (!surfaceGuard || !wrapperGuard || wrapperGuard->shellSurface() != surfaceGuard)
+        return;
     Q_ASSERT(wrapper->parentItem());
     const auto initialState = surface->handle()->fullscreen
         ? SurfaceWrapper::State::Fullscreen
