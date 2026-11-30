@@ -16,13 +16,10 @@
 
 #include <wserver.h>
 #ifndef DISABLE_XWAYLAND
-#include <wxwayland.h>
+#include <wxwaylandsurface.h>
 #endif
 #include <wsurfaceitem.h>
 #include <wxdgpopupsurface.h>
-#ifndef DISABLE_XWAYLAND
-#include <wxwaylandsurface.h>
-#endif
 #include <woutputrenderwindow.h>
 
 #include <wlr_all.h>
@@ -221,6 +218,12 @@ void FocusController::setActivatedSurface(SurfaceWrapper *newActivateSurface, WS
                 newActivateSurface->stackToFirst();
             else
                 newActivateSurface->stackToLast();
+#ifndef DISABLE_XWAYLAND
+            // A prelaunch wrapper can already be active when its real X11
+            // window maps; reapply the native stacking policy for this window
+            // only after the scene order changed.
+            newActivateSurface->applyXWaylandStacking();
+#endif
         }
         return;
     }
@@ -268,6 +271,10 @@ void FocusController::setActivatedSurface(SurfaceWrapper *newActivateSurface, WS
         newActivateSurface->setActivate(true);
     }
 
+#ifndef DISABLE_XWAYLAND
+    if (raise && newActivateSurface)
+        newActivateSurface->applyXWaylandStacking();
+#endif
 }
 
 void FocusController::onRenderWindowActiveFocusItemChanged()
