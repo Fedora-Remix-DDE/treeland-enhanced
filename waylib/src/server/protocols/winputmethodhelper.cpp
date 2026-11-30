@@ -17,60 +17,33 @@
 
 #include <wlr_all.h>
 
-#include <memory>
-
-#include <QQmlInfo>
+#include <QPointer>
+#include <QSet>
 
 WAYLIB_SERVER_BEGIN_NAMESPACE
-struct Q_DECL_HIDDEN GrabHandlerArg {
-    const WInputMethodHelper *const helper;
-    wlr_input_method_keyboard_grab_v2 *grab;
-};
 
-void handleKey(struct wlr_seat_keyboard_grab *grab, uint32_t time_msec, uint32_t key, uint32_t state)
+namespace {
+// A menu may temporarily own the keyboard without changing the text-input
+// owner. Walk the popup chain because the focused popup may be nested.
+bool isXdgPopupOfSurface(WSurface *popup, WSurface *parent)
 {
-    auto arg = reinterpret_cast<GrabHandlerArg*>(grab->data);
-    if (!arg->grab) {
-        qCCritical(lcWlInputMethod) << "Ignore key event for destroyed input method keyboard grab"
-                                  << "key" << key << "state" << state;
-        return;
+    if (!popup || !parent || popup == parent || !parent->handle())
+        return false;
+    auto *surface = popup->handle();
+    while (surface) {
+        const auto *xdg = wlr_xdg_surface_try_from_wlr_surface(surface);
+        if (!xdg || xdg->role != WLR_XDG_SURFACE_ROLE_POPUP || !xdg->popup)
+            return false;
+        surface = xdg->popup->parent;
+        if (surface == parent->handle())
+            return true;
     }
-    for (auto vk: arg->helper->virtualKeyboards()) {
-        if (wlr_keyboard_from_input_device(vk->handle()) == grab->seat->keyboard_state.keyboard) {
-            auto *virtualKeyboard = wlr_input_device_get_virtual_keyboard(vk->handle());
-            if (virtualKeyboard && virtualKeyboard->resource && arg->grab->resource
-                && wl_resource_get_client(virtualKeyboard->resource)
-                    == wl_resource_get_client(arg->grab->resource)) {
-                grab->seat->keyboard_state.default_grab->interface->key(grab, time_msec, key, state);
-                return;
-            }
-        }
-    }
-    wlr_input_method_keyboard_grab_v2_send_key(arg->grab, time_msec, key, state);
+    return false;
+}
 }
 
-void handleModifiers(struct wlr_seat_keyboard_grab *grab, const struct wlr_keyboard_modifiers *modifiers)
-{
-    auto arg = reinterpret_cast<GrabHandlerArg*>(grab->data);
-    if (!arg->grab) {
-        qCCritical(lcWlInputMethod) << "Ignore modifiers for destroyed input method keyboard grab";
-        return;
-    }
-    for (auto vk: arg->helper->virtualKeyboards()) {
-        if (wlr_keyboard_from_input_device(vk->handle()) == grab->seat->keyboard_state.keyboard) {
-            auto *virtualKeyboard = wlr_input_device_get_virtual_keyboard(vk->handle());
-            if (virtualKeyboard && virtualKeyboard->resource && arg->grab->resource
-                && wl_resource_get_client(virtualKeyboard->resource)
-                    == wl_resource_get_client(arg->grab->resource)) {
-                grab->seat->keyboard_state.default_grab->interface->modifiers(grab, modifiers);
-                return;
-            }
-        }
-    }
-    wlr_input_method_keyboard_grab_v2_send_modifiers(arg->grab, const_cast<struct wlr_keyboard_modifiers *>(modifiers));
-}
-
-class Q_DECL_HIDDEN WInputMethodHelperPrivate : public WObjectPrivate
+class Q_DECL_HIDDEN WInputMethodHelperPrivate : public WObjectPrivate,
+                                               public WSeatKeyboardFilter
 {
     W_DECLARE_PUBLIC(WInputMethodHelper)
 public:
@@ -87,9 +60,6 @@ public:
         , enabledTextInput(nullptr)
         , activeInputMethod(nullptr)
         , activeKeyboardGrab(nullptr)
-        , keyboardGrab{}
-        , grabInterface{}
-        , handlerArg({.helper = qq, .grab = nullptr})
     {
         Q_ASSERT(server);
         Q_ASSERT(seat);
@@ -100,60 +70,76 @@ public:
         Q_ASSERT(virtualKeyboardManagerV1);
     }
 
-    void endGrab(wlr_input_method_keyboard_grab_v2 *kgv2)
+    bool isInputMethodVirtualKeyboard(WInputDevice *device) const
     {
-        if (!seat) {
-            qCCritical(lcWlInputMethod) << "Failed to end input method keyboard grab - seat is already destroyed"
-                                      << kgv2;
-            return;
-        }
+        auto *vk = device ? wlr_input_device_get_virtual_keyboard(device->handle()) : nullptr;
+        return vk && activeKeyboardGrab && vk->resource && activeKeyboardGrab->resource
+            && wl_resource_get_client(vk->resource)
+                == wl_resource_get_client(activeKeyboardGrab->resource);
+    }
 
-        auto *kgHandle = kgv2;
-        if (!kgHandle) {
-            qCCritical(lcWlInputMethod) << "Failed to end input method keyboard grab - grab handle is invalid"
-                                      << kgv2;
+    void setKeyboard(WInputDevice *device)
+    {
+        if (!activeKeyboardGrab || isInputMethodVirtualKeyboard(device))
             return;
-        }
+        wlr_input_method_keyboard_grab_v2_set_keyboard(activeKeyboardGrab,
+            device ? wlr_keyboard_from_input_device(device->handle()) : nullptr);
+    }
 
-        if (kgHandle->keyboard) {
-            wlr_seat_keyboard_send_modifiers(seat->handle(), &kgHandle->keyboard->modifiers);
-        }
-        // Only end the grab if our grab is still the active one on the seat.
-        // A popup grab may have silently replaced us (wlr_seat_keyboard_start_grab
-        // unconditionally overwrites keyboard_state.grab).
-        auto isStillActive = seat->handle()->keyboard_state.grab == &keyboardGrab;
-        qCDebug(lcWlInputMethod) << "endGrab: isStillActive" << isStillActive << "grab ptr"
-                                 << seat->handle()->keyboard_state.grab << "&keyboardGrab"
-                                 << &keyboardGrab;
-        if (isStillActive) {
-            wlr_seat_keyboard_end_grab(seat->handle());
+    void resetKeyboardRouting()
+    {
+        forwardedKeys.clear();
+        if (!seat || !seat->isValid())
+            return;
+        auto *device = seat->keyboardGroupKeyboard();
+        if (!device)
+            device = seat->keyboard();
+        if (device) {
+            auto *keyboard = wlr_keyboard_from_input_device(device->handle());
+            wlr_seat_keyboard_send_modifiers(seat->handle(), &keyboard->modifiers);
         }
     }
 
-    void setKeyboard(wlr_input_method_keyboard_grab_v2 *kgv2, WInputDevice *keyboard)
+    bool canFilter(WSeat *eventSeat, WInputDevice *device) const
     {
-        auto *kgHandle = kgv2;
-        if (!kgHandle) {
-            qCCritical(lcWlInputMethod) << "Failed to set keyboard for input method grab - grab handle is invalid"
-                                      << kgv2 << "keyboard" << keyboard;
-            return;
-        }
+        // The input-method endpoint must never replace a native popup or
+        // drag grab. The IM's virtual keyboard delivers results to the app.
+        return !suspended && seat == eventSeat && activeKeyboardGrab && inputMethodActive && enabledTextInput
+            && seat->keyboardFocusSurface() == enabledTextInput->focusedSurface()
+            && !wlr_seat_keyboard_has_grab(seat->handle())
+            && !isInputMethodVirtualKeyboard(device);
+    }
 
-        if (keyboard) {
-            auto *virtualKeyboard = wlr_input_device_get_virtual_keyboard(keyboard->handle());
-            // refer to:
-            // https://github.com/swaywm/sway/blob/master/sway/input/keyboard.c#L391
-            if (virtualKeyboard
-                && virtualKeyboard->resource
-                && kgHandle->resource
-                && wl_resource_get_client(virtualKeyboard->resource)
-                    == wl_resource_get_client(kgHandle->resource)) {
-                return;
-            }
-            wlr_input_method_keyboard_grab_v2_set_keyboard(kgv2, wlr_keyboard_from_input_device(keyboard->handle()));
-        } else {
-            wlr_input_method_keyboard_grab_v2_set_keyboard(kgv2, nullptr);
+    bool filterKey(WSeat *eventSeat, WInputDevice *device, uint32_t keycode,
+                   uint32_t state, uint32_t timestamp) override
+    {
+        if (!canFilter(eventSeat, device))
+            return false;
+        if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+            // A press sent to the application must also be released there.
+            if (!forwardedKeys.remove(keycode))
+                return false;
         }
+        setKeyboard(device);
+        wlr_input_method_keyboard_grab_v2_send_key(activeKeyboardGrab, timestamp, keycode, state);
+        if (state == WL_KEYBOARD_KEY_STATE_PRESSED)
+            forwardedKeys.insert(keycode);
+        return true;
+    }
+
+    bool filterModifiers(WSeat *eventSeat, WInputDevice *device,
+                         const wlr_keyboard_modifiers *modifiers) override
+    {
+        if (!canFilter(eventSeat, device))
+            return false;
+        // set_keyboard already sends modifiers on a keyboard switch.
+        auto *keyboard = wlr_keyboard_from_input_device(device->handle());
+        if (activeKeyboardGrab->keyboard == keyboard)
+            wlr_input_method_keyboard_grab_v2_send_modifiers(activeKeyboardGrab,
+                const_cast<wlr_keyboard_modifiers *>(modifiers));
+        else
+            setKeyboard(device);
+        return true;
     }
 
     const QPointer<WServer> server;
@@ -170,10 +156,10 @@ public:
     WInputMethodV2 *activeInputMethod { nullptr };
     wlr_input_method_keyboard_grab_v2 *activeKeyboardGrab {nullptr};
 
-    wlr_seat_keyboard_grab keyboardGrab;
-    wlr_keyboard_grab_interface grabInterface;
-    GrabHandlerArg handlerArg;
-    std::unique_ptr<WListenerOwner> keyboardGrabListenerOwner;
+    WScopedListener keyboardGrabDestroyListener;
+    QSet<uint32_t> forwardedKeys;
+    bool inputMethodActive = false;
+    bool suspended = false;
 
     QList<WTextInput *> textInputs;
     QList<WInputDevice *> virtualKeyboards;
@@ -186,13 +172,11 @@ WInputMethodHelper::WInputMethodHelper(WServer *server, WSeat *seat, const Proto
     , WObject(*new WInputMethodHelperPrivate(server, seat, this, protocols))
 {
     W_D(WInputMethodHelper);
+    d->seat->setKeyboardFilter(d);
     QObject::connect(d->seat, &WSeat::keyboardFocusSurfaceChanged, this, &WInputMethodHelper::resendKeyboardFocus);
     QObject::connect(d->seat, &WSeat::keyboardChanged, this, [d] {
-        if (auto *activeKG = d->activeKeyboardGrab)
-            d->setKeyboard(activeKG, d->seat->keyboard());
+        d->setKeyboard(d->seat->keyboard());
     });
-    d->seat->listeners(this)->add(&d->seat->handle()->events.keyboard_grab_begin, this,
-        &WInputMethodHelper::handleKeyboardGrabBegin);
     connect(d->inputMethodManagerV2, &WInputMethodManagerV2::newInputMethod, this, &WInputMethodHelper::handleNewIMV2);
     connect(d->textInputManagerV3, &WTextInputManagerV3::newTextInput, this, &WInputMethodHelper::handleNewTI);
     connect(d->virtualKeyboardManagerV1, &WVirtualKeyboardManagerV1::newVirtualKeyboard, this, &WInputMethodHelper::handleNewVKV1);
@@ -204,6 +188,10 @@ WInputMethodHelper::~WInputMethodHelper()
 {
     teardown();
     W_D(WInputMethodHelper);
+    d->keyboardGrabDestroyListener.disconnect();
+    d->activeKeyboardGrab = nullptr;
+    if (d->seat && d->seat->keyboardFilter() == d)
+        d->seat->setKeyboardFilter(nullptr);
     // The wrappers tracked below have no QObject parent and their destroy
     // callbacks capture this private; the native objects may outlive the
     // helper (which is deleted before the WServer), so release them here
@@ -252,15 +240,6 @@ WInputMethodHelper::~WInputMethodHelper()
     if (d->virtualKeyboardManagerV1) d->virtualKeyboardManagerV1->disconnect(this);
 }
 
-WTextInput *WInputMethodHelper::focusedTextInput() const
-{
-    W_DC(WInputMethodHelper);
-    auto focused = std::find_if(d->textInputs.begin(), d->textInputs.end(), [](WTextInput *ti) {
-        return ti->focusedSurface() != nullptr;
-    });
-    return focused != d->textInputs.end() ? *focused : nullptr;
-}
-
 WTextInput *WInputMethodHelper::enabledTextInput() const
 {
     W_DC(WInputMethodHelper);
@@ -304,29 +283,43 @@ void WInputMethodHelper::setInputMethod(WInputMethodV2 *im)
     if (d->activeInputMethod)
         d->activeInputMethod->removeListeners(this);
     d->activeInputMethod = im;
+    d->inputMethodActive = false;
     if (d->activeInputMethod)
         d->activeInputMethod->listeners(this)->add(&im->handle()->events.destroy, this,
             &WInputMethodHelper::handleActiveIMDestroyed);
 }
 
-wlr_input_method_keyboard_grab_v2 *WInputMethodHelper::activeKeyboardGrab() const
+bool WInputMethodHelper::inputMethodConnected() const
 {
-    W_DC(WInputMethodHelper);
-    return d->activeKeyboardGrab;
+    return inputMethod() != nullptr;
 }
 
-bool WInputMethodHelper::isActiveKeyboardGrabOwner() const
+bool WInputMethodHelper::inputMethodActive() const
 {
-    W_DC(WInputMethodHelper);
-    if (!d->activeKeyboardGrab)
-        return false;
-    return d->seat->handle()->keyboard_state.grab == &d->keyboardGrab;
+    return d_func()->inputMethodActive;
 }
 
-const QList<WInputDevice *> &WInputMethodHelper::virtualKeyboards() const
+bool WInputMethodHelper::isSuspended() const
 {
-    W_DC(WInputMethodHelper);
-    return d->virtualKeyboards;
+    return d_func()->suspended;
+}
+
+void WInputMethodHelper::deactivate()
+{
+    W_D(WInputMethodHelper);
+    if (d->suspended)
+        return;
+    d->suspended = true;
+    notifyLeave();
+}
+
+void WInputMethodHelper::activate()
+{
+    W_D(WInputMethodHelper);
+    if (!d->suspended)
+        return;
+    d->suspended = false;
+    resendKeyboardFocus();
 }
 
 void WInputMethodHelper::handleNewIMV2(wlr_input_method_v2 *imv2)
@@ -365,47 +358,31 @@ void WInputMethodHelper::handleNewIMV2(wlr_input_method_v2 *imv2)
     // into an activate. Only activate when the resend activated nothing: several
     // text inputs of one client can pass through handleTIEnabled() and leave the
     // same one enabled as before, so comparing enabledTextInput() is not enough.
-    if (d->activationCount == activationsBeforeResend) {
+    if (!d->suspended && d->activationCount == activationsBeforeResend) {
         if (auto *ti = enabledTextInput(); ti && ti->focusedSurface())
             activateTextInput(ti);
     }
+    Q_EMIT inputMethodChanged(true);
 }
 
 void WInputMethodHelper::handleNewKGV2(wlr_input_method_keyboard_grab_v2 *kgv2)
 {
     W_D(WInputMethodHelper);
-    Q_ASSERT(d->seat);
-    if (auto activeKG = activeKeyboardGrab()) {
-        d->endGrab(activeKG);
-    }
+    if (!d->seat || !d->seat->isValid())
+        return;
+    d->keyboardGrabDestroyListener.disconnect();
+    d->resetKeyboardRouting();
     d->activeKeyboardGrab = kgv2;
-    d->setKeyboard(kgv2, d->seat->keyboard());
-    // Base the IME grab on the seat's default keyboard grab interface, not
-    // whatever grab happens to be active right now. Copying the active grab
-    // also copies its cancel() callback: if a DnD drag grab is active, endGrab
-    // would later call drag_handle_keyboard_cancel() with our handlerArg as the
-    // wlr_drag*, crashing in drag_destroy(). The default interface's cancel()
-    // is a no-op, which is what an IME grab (ended explicitly) needs.
-    d->grabInterface = *d->seat->handle()->keyboard_state.default_grab->interface;
-    d->grabInterface.key = handleKey;
-    d->grabInterface.modifiers = handleModifiers;
-    d->keyboardGrab.seat = d->seat->handle();
-    d->handlerArg.grab = kgv2;
-    d->keyboardGrab.data = &d->handlerArg;
-    d->keyboardGrab.interface = &d->grabInterface;
-    wlr_seat_keyboard_start_grab(d->seat->handle(), &d->keyboardGrab);
-    qCDebug(lcWlInputMethod) << "IME keyboard grab installed";
-    d->keyboardGrabListenerOwner = std::make_unique<WListenerOwner>();
-    auto *grabOwner = d->keyboardGrabListenerOwner.get();
-    d->seat->listeners(grabOwner)->add(&kgv2->events.destroy, this, [this, d, kgv2, grabOwner] {
-            qCDebug(lcWlInputMethod) << "IME keyboard grab before_destroy";
-            Q_ASSERT(activeKeyboardGrab() == kgv2);
-            d->endGrab(kgv2);
-            d->activeKeyboardGrab = nullptr;
-            d->handlerArg.grab = nullptr;
-            d->seat->removeListeners(grabOwner);
-            d->keyboardGrabListenerOwner.reset();
-        });
+    auto *keyboard = d->seat->keyboard();
+    if (!keyboard || d->isInputMethodVirtualKeyboard(keyboard))
+        keyboard = d->seat->keyboardGroupKeyboard();
+    d->setKeyboard(keyboard);
+
+    d->keyboardGrabDestroyListener.init(&kgv2->events.destroy, this, [d](void *) {
+        d->activeKeyboardGrab = nullptr;
+        d->keyboardGrabDestroyListener.disconnect();
+        d->resetKeyboardRouting();
+    });
 }
 
 void WInputMethodHelper::handleNewIPSV2(wlr_input_popup_surface_v2 *ipsv2)
@@ -457,25 +434,15 @@ void WInputMethodHelper::handleNewVKV1(wlr_virtual_keyboard_v1 *vkv1)
     });
 }
 
-void WInputMethodHelper::handleKeyboardGrabBegin()
-{
-    W_D(WInputMethodHelper);
-    // If another grab (popup, drag, etc.) silently replaced our keyboard grab,
-    // notify all text inputs to leave so the IME can deactivate.
-    // Our grab v2 object is still alive (endGrab only runs on before_destroy),
-    // so activeKeyboardGrab is non-null, but seat->keyboard_state.grab no longer
-    // points to our keyboardGrab.
-    if (d->activeKeyboardGrab && d->seat->handle()->keyboard_state.grab != &d->keyboardGrab) {
-        qCDebug(lcWlInputMethod) << "IME keyboard grab silently replaced, notifying leave";
-        notifyLeave();
-    }
-}
-
 void WInputMethodHelper::resendKeyboardFocus()
 {
     W_D(WInputMethodHelper);
+    if (d->suspended || !d->seat)
+        return;
     qCInfo(lcWlInputMethod()) << "resend keyboard focus";
     auto focus = d->seat->keyboardFocusSurface();
+    if (isXdgPopupOfSurface(focus, textInputFocusSurface()))
+        return;
     WTextInput *staleDisabledTI = nullptr;
     // Deactivate any stale enabledTextInput before re-entering surfaces (e.g.
     // when wlroots silently cleared focused_surface on surface destroy without
@@ -489,6 +456,8 @@ void WInputMethodHelper::resendKeyboardFocus()
         disableTI(staleDisabledTI);
     }
     for (auto textInput : std::as_const(d->textInputs)) {
+        if (textInput->seat() != d->seat)
+            continue;
         const bool leavingSurface =
             textInput->focusedSurface() && textInput->focusedSurface() != focus;
         if (leavingSurface) {
@@ -501,8 +470,7 @@ void WInputMethodHelper::resendKeyboardFocus()
         qCDebug(lcWlInputMethod()) << "trying to send focus to" << textInput << "from client" << textInput->waylandClient();
         if (focus->waylandClient() == textInput->waylandClient()) {
             qCDebug(lcWlInputMethod) << "focus sent to" << textInput;
-            if ((!textInput->seat() || textInput->seat() == d->seat)
-                && textInput->focusedSurface() != focus) {
+            if (textInput->focusedSurface() != focus) {
                 const int activationsBeforeEnter = d->activationCount;
                 textInput->sendEnter(focus);
                 // text-input-v3 does not re-emit enabled() from sendEnter():
@@ -533,14 +501,18 @@ void WInputMethodHelper::connectToTI(WTextInput *ti)
 
 void WInputMethodHelper::disableTI(WTextInput *ti)
 {
+    W_D(WInputMethodHelper);
     Q_ASSERT(ti);
     if (enabledTextInput() == ti) {
         // Should we consider the case when the same text input is disabled and then enabled at the same time.
         auto im = inputMethod();
-        if (im) {
+        if (im && d->inputMethodActive) {
             im->sendDeactivate();
             im->sendDone();
+            d->inputMethodActive = false;
         }
+        if (d->activeKeyboardGrab)
+            d->resetKeyboardRouting();
         setEnabledTextInput(nullptr);
     }
 }
@@ -556,23 +528,23 @@ void WInputMethodHelper::handleNewTI(WTextInput *ti)
     connect(ti, &WTextInput::entityAboutToDestroy, this, [this, d, ti]{
         d->textInputs.removeAll(ti);
         disableTI(ti);
-        ti->disconnect();
     }); // textInputs only save and traverse text inputs, do not handle connections
     // Whether this text input belongs to current seat or not, we should connect
     // its requestFocus signal for it might request focus from another seat to activate
     // itself here. For example, text input v1.
     connect(ti, &WTextInput::requestFocus, this, [this, ti, d]{
-        if (ti->seat() && d->seat == ti->seat()) {
-            connectToTI(ti);
-            if (auto surface = d->seat->keyboardFocusSurface()) {
-                ti->sendEnter(surface);
-            }
+        if (!d->seat || ti->seat() != d->seat)
+            return;
+        connectToTI(ti);
+        if (auto *surface = d->seat->keyboardFocusSurface();
+            !d->suspended && surface && surface == ti->focusedSurface()) {
+            ti->sendEnter(surface);
         }
     });
     if (ti->seat() && d->seat == ti->seat()) {
         connectToTI(ti);
-        if (auto *surface = d->seat->keyboardFocusSurface(); surface
-            && surface->waylandClient() == ti->waylandClient()) {
+        if (auto *surface = d->seat->keyboardFocusSurface();
+            !d->suspended && surface && surface->waylandClient() == ti->waylandClient()) {
             ti->sendEnter(surface);
         }
     }
@@ -584,6 +556,7 @@ void WInputMethodHelper::activateTextInput(WTextInput *ti)
     auto im = inputMethod();
     Q_ASSERT(im);
     ++d->activationCount;
+    d->inputMethodActive = true;
     im->sendActivate();
     if (ti->features().testFlag(IME::F_SurroundingText)) {
         im->sendSurroundingText(ti->surroundingText(), ti->surroundingCursor(), ti->surroundingAnchor());
@@ -597,8 +570,10 @@ void WInputMethodHelper::activateTextInput(WTextInput *ti)
 
 void WInputMethodHelper::enableTextInput(WTextInput *ti)
 {
+    W_D(WInputMethodHelper);
     Q_ASSERT(ti);
-    if (!ti->focusedSurface())
+    if (d->suspended || !d->seat || ti->seat() != d->seat
+        || !ti->focusedSurface() || ti->focusedSurface() != d->seat->keyboardFocusSurface())
         return;
     auto im = inputMethod();
     auto activeTI = enabledTextInput();
@@ -632,6 +607,8 @@ void WInputMethodHelper::handleTIDisabled()
 
 void WInputMethodHelper::handleTICommitted()
 {
+    if (isSuspended())
+        return;
     WTextInput *ti = qobject_cast<WTextInput*>(sender());
     Q_ASSERT(ti);
     if (!ti->focusedSurface()) {
@@ -685,13 +662,14 @@ void WInputMethodHelper::handleActiveIMDestroyed()
     setInputMethod(nullptr);
     delete im;
     notifyLeave();
+    Q_EMIT inputMethodChanged(false);
 }
 
 void WInputMethodHelper::notifyLeave()
 {
     W_D(WInputMethodHelper);
     for (auto *ti : std::as_const(d->textInputs)) {
-        if (ti->focusedSurface()) {
+        if (ti->seat() == d->seat && ti->focusedSurface()) {
             ti->sendLeave();
             disableTI(ti);
         }

@@ -1294,6 +1294,16 @@ SurfaceWrapper *SurfaceWrapper::parentSurface() const
     return m_parentSurface;
 }
 
+void SurfaceWrapper::updateInputPopupPosition()
+{
+    if (!m_parentSurface || m_wrapperAboutToRemove)
+        return;
+    if (m_ownsOutput)
+        m_ownsOutput->arrangePopupSurface(this);
+    else
+        setOwnsOutput(m_parentSurface->ownsOutput());
+}
+
 Output *SurfaceWrapper::ownsOutput() const
 {
     return m_ownsOutput;
@@ -3378,8 +3388,13 @@ void SurfaceWrapper::addSubSurface(SurfaceWrapper *surface)
     surface->updateStackingLayer();
     m_subSurfaces.append(surface);
     surface->ensureAboveParent();
-    if (surface->m_type == Type::InputPopup)
+    if (surface->m_type == Type::InputPopup) {
+        connect(this, &SurfaceWrapper::geometryChanged,
+                surface, &SurfaceWrapper::updateInputPopupPosition);
+        connect(this, &SurfaceWrapper::ownsOutputChanged,
+                surface, &SurfaceWrapper::updateInputPopupPosition);
         surface->updateVisible();
+    }
 }
 
 void SurfaceWrapper::removeSubSurface(SurfaceWrapper *surface)
@@ -3388,8 +3403,13 @@ void SurfaceWrapper::removeSubSurface(SurfaceWrapper *surface)
     surface->m_parentSurface = nullptr;
     surface->updateStackingLayer();
     m_subSurfaces.removeOne(surface);
-    if (surface->m_type == Type::InputPopup)
+    if (surface->m_type == Type::InputPopup) {
+        disconnect(this, &SurfaceWrapper::geometryChanged,
+                   surface, &SurfaceWrapper::updateInputPopupPosition);
+        disconnect(this, &SurfaceWrapper::ownsOutputChanged,
+                   surface, &SurfaceWrapper::updateInputPopupPosition);
         surface->updateVisible();
+    }
 }
 
 const QList<SurfaceWrapper *> &SurfaceWrapper::subSurfaces() const
