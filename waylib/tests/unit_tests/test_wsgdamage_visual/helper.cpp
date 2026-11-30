@@ -12,13 +12,11 @@
 #include <woutputrenderwindow.h>
 #include <woutputviewport.h>
 #include <wquickoutputlayout.h>
+#include <wlr_all.h>
 #include <wrenderhelper.h>
 #include <wsocket.h>
 #include <wsurface.h>
 #include <wxdgtoplevelsurface.h>
-
-#include <wayland-server-core.h>
-#include <wlr/types/wlr_xdg_shell.h>
 
 #include <QCursor>
 #include <QDebug>
@@ -45,6 +43,17 @@ VisualHelper::VisualHelper(QObject *parent)
     m_cursor->setLayout(m_outputLayout);
     m_cursor->setCursor(QCursor(Qt::ArrowCursor));
     m_cursor->setVisible(true);
+}
+
+VisualHelper::~VisualHelper()
+{
+    // QQmlApplicationEngine deletes the render window before its singletons.
+    // Drop the outputs and their buffers before destroying the imported GPU.
+    m_server->stop();
+    if (m_allocator)
+        wlr_allocator_destroy(m_allocator);
+    if (m_renderer)
+        wlr_renderer_destroy(m_renderer);
 }
 
 void VisualHelper::initProtocols(WOutputRenderWindow *window, QQmlEngine *qmlEngine)

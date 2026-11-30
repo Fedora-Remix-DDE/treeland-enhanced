@@ -21,13 +21,13 @@
 #include <QSGImageNode>
 #include <QSGSimpleRectNode>
 #include <QPainter>
+#include <QQuickRenderControl>
 
 #include <private/qsgsoftwarerenderer_p.h>
 #include <private/qsgsoftwarerenderablenodeupdater_p.h>
 #include <private/qsgsoftwarerenderablenode_p.h>
 #include <private/qsgplaintexture_p.h>
 #include <private/qquickitem_p.h>
-#include <private/qsgdefaultrendercontext_p.h>
 #include <private/qsgrenderer_p.h>
 #include <private/qrhi_p.h>
 #ifndef QT_NO_OPENGL
@@ -451,17 +451,21 @@ bool WBufferRenderer::beginRender(wlr_buffer *target, WGlobal::ColorLoadPolicy m
         d->renderHelper = new WRenderHelper(d->output->renderer());
     d->renderHelper->setSize(QSize(target->width, target->height));
 
-    // Acquire the render target before touching any cycle state: returning
-    // false here must not change the pixel size, mark damage, create the
-    // renderer, emit beforeRendering(), clear the last regions, or leave the
-    // target set.
+    // Inspect the renderer's attachments before touching cycle state.
+    // A failed acquire cannot emit beforeRendering or consume damage.
     auto wd = QQuickWindowPrivate::get(window());
     Q_ASSERT(wd->renderControl);
-    auto rt = d->renderHelper->acquireRenderTarget(wd->renderControl, target, mode);
+    ensureRenderer(wd->context);
+    const bool vulkan = wd->rhi && wd->rhi->backend() == QRhi::Vulkan;
+    const bool backdrop = vulkan && d->batchRenderer && d->batchRenderer->hasBackdropNodes();
+    const bool depthStencil = !vulkan || !d->batchRenderer || d->batchRenderer->needsDepthStencil();
+    const bool fullDraw = d->batchRenderer
+        && d->batchRenderer->damageMode() != WSGBatchRenderer::Renderer::DamageMode::Full;
+    const auto load = fullDraw ? WGlobal::ColorLoadPolicy::Clear : mode;
+    auto rt = d->renderHelper->acquireRenderTarget(wd->renderControl, target, load,
+                                                   backdrop, depthStencil);
     if (rt.isNull())
         return false;
-
-    ensureRenderer(wd->context);
 
     // The cycle consumes the damage the caller's settleDamage() committed;
     // render() asserts that the viewport was settled since the previous
@@ -482,7 +486,7 @@ bool WBufferRenderer::beginRender(wlr_buffer *target, WGlobal::ColorLoadPolicy m
     } else {
         Q_ASSERT(rtd->type == QQuickRenderTargetPrivate::Type::RhiRenderTarget);
         sgRT.rt = rtd->u.rhiRt;
-        sgRT.cb = wd->redirect.commandBuffer;
+        sgRT.cb = wd->renderControl->commandBuffer();
         Q_ASSERT(sgRT.cb);
         sgRT.rpDesc = rtd->u.rhiRt->renderPassDescriptor();
 
@@ -553,7 +557,8 @@ bool WBufferRenderer::render(const WDamageRegion &bufferAgeDamage)
 
     d->renderer->setDevicePixelRatio(window()->effectiveDevicePixelRatio());
     d->renderer->setDeviceRect(bufferRect);
-    d->renderer->setRenderTarget(d->state.sgRenderTarget);
+    d->state.context->beginNextFrame(d->renderer, d->state.sgRenderTarget,
+                                    nullptr, nullptr, nullptr);
     const auto viewportRect = scaleToRect(viewport->targetRect(), d->devicePixelRatio);
 
     auto softwareRenderer = dynamic_cast<QSGSoftwareRenderer*>(d->renderer);
@@ -665,11 +670,6 @@ bool WBufferRenderer::render(const WDamageRegion &bufferAgeDamage)
         }
     }
 
-#ifdef ENABLE_VULKAN_RENDER
-    if (d->renderHelper)
-        d->renderHelper->prepareVulkanRenderTarget(d->state.sgRenderTarget.cb, d->state.renderTarget);
-#endif
-
     const QMatrix4x4 sceneToBuffer = sceneToBufferTransform(d->pixelSize);
 
     if (tracksDamage) {
@@ -718,13 +718,11 @@ bool WBufferRenderer::render(const WDamageRegion &bufferAgeDamage)
     d->state.context->renderNextFrame(d->renderer);
     if (tracksDamage)
         d->batchRenderer->setDamageScissorTarget(nullptr);
-#ifdef ENABLE_VULKAN_RENDER
-    if (d->renderHelper)
-        d->renderHelper->finishVulkanRenderTarget(d->state.sgRenderTarget.cb, d->state.renderTarget);
-#endif
-    if (d->batchRenderer && !d->batchRenderer->renderSucceeded()) {
-        d->state.target.reset();
-        markFullDamage();
+    const bool released = !isVulkanRhi
+        || d->renderHelper->releaseRenderBuffer(wd->renderControl, currentBuffer(),
+                                               currentRenderTarget(), "compositor-render-target");
+    if (!released || (d->batchRenderer && !d->batchRenderer->renderSucceeded())) {
+        discardRender();
         return false;
     }
 
@@ -804,11 +802,6 @@ bool WBufferRenderer::render(const WDamageRegion &bufferAgeDamage)
         }
     }
 
-    if (auto dr = qobject_cast<QSGDefaultRenderContext*>(d->state.context)) {
-        QRhiResourceUpdateBatch *resourceUpdates = wd->rhi->nextResourceUpdateBatch();
-        dr->currentFrameCommandBuffer()->resourceUpdate(resourceUpdates);
-    }
-
     if (d->shouldCacheBuffer())
         wTextureProvider()->setBuffer(d->state.target.get());
     return true;
@@ -840,6 +833,19 @@ void WBufferRenderer::endRender()
 #endif
 
     Q_EMIT afterRendering();
+}
+
+void WBufferRenderer::discardRender()
+{
+    Q_D(WBufferRenderer);
+    if (d->textureProvider && d->state.target
+        && d->textureProvider->wlrBuffer() == d->state.target.get()) {
+        d->textureProvider->setBuffer(d->lastBuffer);
+    }
+    d->state.target.reset();
+    d->lastRenderRegion.clear();
+    d->lastFlushRegion.clear();
+    markFullDamage();
 }
 
 void WBufferRenderer::componentComplete()
@@ -1112,6 +1118,25 @@ void WBufferRenderer::markFullDamage()
     Q_D(WBufferRenderer);
     if (auto viewport = d->viewport.lock())
         viewport->markFull();
+}
+
+QRhiRenderTarget *WBufferRenderer::currentVulkanBackdropResumeTarget() const
+{
+    Q_D(const WBufferRenderer);
+    if (!d->renderHelper)
+        return nullptr;
+    const auto resume = d->renderHelper->vulkanBackdropResumeRenderTarget(currentBuffer());
+    return resume.isNull() ? nullptr : QQuickRenderTargetPrivate::get(&resume)->u.rhiRt;
+}
+
+void WBufferRenderer::invalidateRenderBuffers()
+{
+    Q_D(WBufferRenderer);
+    if (d->renderHelper) {
+        d->renderHelper->invalidateRenderBuffers();
+        d->renderHelper->cleanupRetiredRenderResources();
+    }
+    markFullDamage();
 }
 
 WAYLIB_SERVER_END_NAMESPACE

@@ -43,6 +43,7 @@ public:
     void endRender() override;
 
 private:
+    void retireSwapchain(wlr_swapchain *swapchain);
     WUniquePointer<wlr_swapchain> m_swapchain;
     WDamageRing m_damageRing;
 

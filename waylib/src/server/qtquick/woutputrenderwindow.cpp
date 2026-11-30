@@ -8,10 +8,15 @@
 #include "woutputhelper.h"
 #include "wrenderhelper.h"
 #include "wbackend.h"
+#include "wcursor.h"
 #include "woutputviewport.h"
 #include "woutputviewport_p.h"
 #include "wqmlhelper_p.h"
 #include "woutputlayer.h"
+#include "wpresentation.h"
+#include "wquickcursor.h"
+#include "wsgtextureprovider.h"
+#include "wsurface.h"
 #include "wbufferrenderer_p.h"
 #include "private/woutputbufferrenderer_p.h"
 #include "wquicktextureproxy.h"
@@ -29,6 +34,7 @@
 #include "wrenderbuffernode_p.h"
 #include "wsgbatchrenderer_p.h"
 #include "private/wprivateaccessor_p.h"
+#include "utils/private/wvulkantrace_p.h"
 
 #include "platformplugin/qwlrootsintegration.h"
 #include "platformplugin/qwlrootscreen.h"
@@ -44,6 +50,7 @@
 #include <QOpenGLFunctions>
 #include <QSGSimpleRectNode>
 #include <QRunnable>
+#include <QScopedValueRollback>
 #include <algorithm>
 #include <memory>
 #include <vector>
@@ -73,6 +80,13 @@ W_DECLARE_PRIVATE_MEMBER(QQuickAnimCtrl_m_runningAnimators_tag, QQuickAnimatorCo
 W_DECLARE_PRIVATE_MEMBER(QQuickAnimCtrl_m_window_tag, QQuickAnimatorController, m_window, QQuickWindow*);
 
 WAYLIB_SERVER_BEGIN_NAMESPACE
+
+static thread_local WOutputRenderWindow *s_vulkanRenderWindow = nullptr;
+
+WOutputRenderWindow *activeVulkanRenderWindow()
+{
+    return s_vulkanRenderWindow;
+}
 
 // Call it before any wlroots render to clean up the GL state in Qt.
 // If you don't do this, there will be tearing, flickering and other graphics problems
@@ -186,11 +200,14 @@ public:
     inline void init() {
         // TODO: pre update scale after WOutputHelper::setScale
         QObject::connect(outputViewport()->output(), &WOutput::scaleChanged, this, &OutputHelper::updateSceneDPR);
+        if (WRenderHelper::isVulkanRenderer(output()->renderer))
+            m_present.init(&output()->events.present, this, &OutputHelper::present);
         updateHighlightItem();
     }
 
     inline wlr_output *output() const {
-        return outputViewport()->output()->handle();
+        auto *nativeOutput = WOutputHelper::output();
+        return nativeOutput ? nativeOutput->handle() : nullptr;
     }
 
     inline WOutputRenderWindow *renderWindow() const {
@@ -211,6 +228,9 @@ public:
     }
 
     inline void invalidate() {
+        m_present.disconnect();
+        m_feedback.clear();
+        m_pendingCursor.reset();
         delete m_highlight;
         m_highlight = nullptr;
         WOutputHelper::invalidate();
@@ -273,6 +293,10 @@ public:
                                            bool forceRender);
     bool commit(WOutputBufferRenderer *renderer);
     bool tryToHardwareCursor(const LayerData *layer);
+    bool moveHardwareCursor(const LayerData *layer, const QPoint &hotSpot);
+    bool moveHardwareCursor(WQuickCursor *cursor);
+    bool flushHardwareCursor();
+    void present(wlr_output_event_present *event);
 
     WOutputViewport *m_output = nullptr;
     QPointer<WRegionHighlightItem> m_highlight;
@@ -282,6 +306,13 @@ public:
     QPointer<WOutputBufferRenderer> m_cursorRenderer;
     BufferRendererProxy *m_cursorLayerProxy = nullptr;
     uint m_hardwareCursorRenderComplete:1 = false;
+    bool m_cursorCommitPending = false;
+    bool m_cursorCommitFailed = false;
+    QPoint m_cursorHotSpot;
+    WBufferUnlockPtr m_pendingCursor;
+    QPointer<WQuickCursor> m_hardwareCursorSource;
+    WScopedListener m_present;
+    QHash<quint32, QList<std::shared_ptr<wlr_presentation_feedback>>> m_feedback;
     // The layer changes in the main scene
     uint layerStateDirty:1 = false;
     // A rendered buffer was not committed: the next commit must present a
@@ -397,6 +428,42 @@ class Q_DECL_HIDDEN RenderControl : public QQuickRenderControl
 public:
     RenderControl() = default;
 
+    bool beginFrameChecked(bool fence = false)
+    {
+        beginFrame();
+        auto *d = QQuickRenderControlPrivate::get(this);
+        if (d->frameStatus != QQuickRenderControlPrivate::RecordingFrame)
+            return false;
+        // Scene inspection syncs in a separate offscreen frame. Qt Quick layers
+        // and grab jobs must use this frame's command buffer even without sync().
+        auto *wd = QQuickWindowPrivate::get(d->window);
+        wd->context->prepareSync(d->window->effectiveDevicePixelRatio(), commandBuffer(),
+                                 d->window->graphicsConfiguration());
+        if (d->rhi->backend() == QRhi::Vulkan) {
+            WRenderHelper::beginVulkanFrame(d->rhi);
+            if (fence)
+                WRenderHelper::beginVulkanFrameFence(d->rhi);
+        }
+        return true;
+    }
+
+    bool endFrameChecked(bool fence = false)
+    {
+        auto *d = QQuickRenderControlPrivate::get(this);
+        auto *wd = QQuickWindowPrivate::get(d->window);
+        wd->context->endNextFrame(wd->renderer);
+        const bool vulkan = d->rhi->backend() == QRhi::Vulkan;
+        const bool exportFence = vulkan && fence && WRenderHelper::prepareVulkanFrameFenceSubmit(d->rhi);
+        const auto result = d->rhi->endOffscreenFrame();
+        if (vulkan)
+            WRenderHelper::endVulkanFrame(d->rhi);
+        if (exportFence && result == QRhi::FrameOpSuccess)
+            WRenderHelper::importVulkanFrameFence(d->rhi);
+        d->frameStatus = QQuickRenderControlPrivate::NotRecordingFrame;
+        Q_EMIT d->window->afterFrameEnd();
+        return result == QRhi::FrameOpSuccess;
+    }
+
     QWindow *renderWindow(QPoint *) override {
         return m_renderWindow;
     }
@@ -472,9 +539,12 @@ public:
     void sortOutputs();
 
     void requestInspectScene();
+    void requestRenderJobs();
     void inspectSceneAndScheduleFrames(OutputHelper *currentFrameOutput = nullptr);
     void render(OutputHelper *helper, bool doCommit);
     void doRender(OutputHelper *helper, bool doCommit, bool forceRender = false);
+    bool releaseSamples(const QList<wlr_texture *> &textures);
+    bool releaseClientSamples();
 
     inline void pushRenderer(WBufferRenderer *renderer) {
         rendererList.push(renderer);
@@ -501,6 +571,7 @@ public:
     uint animatorRunning : 1 = false;       // QQuickAnimatorController has running animators
     uint renderEnabled : 1 = true;        // doRender/inspect no-op while false
     uint disableLayers : 1 = false;       // skip output layers unless a layer forces itself
+    uint renderJobsRequested : 1 = false;
 
     WPointer<wlr_renderer> m_renderer;
     WPointer<wlr_allocator> m_allocator;
@@ -516,6 +587,19 @@ public:
 #endif
 
     QStack<WBufferRenderer*> rendererList;
+    QList<wlr_texture *> passSamples;
+    QHash<wlr_texture *, std::shared_ptr<wlr_buffer>> clientSamples;
+    QPointer<WPresentation> presentation;
+    QPointer<WOutput> presentationOutput;
+    QList<QPointer<WSurface>> paintedSurfaces;
+    bool collectClientSamples = false;
+    bool frameFailed = false;
+    bool synchronizationFailed = false;
+    bool captureNeedsCompletion = false;
+    bool stageQueueVerified = false;
+    bool stageBatchDisabled = false;
+    bool scanoutFenceDisabled = false;
+    int beginFailures = 0;
 
     QScopedPointer<QAnimationDriver> animationDriver;
 
@@ -528,6 +612,109 @@ public:
 WOutputRenderWindowPrivate *OutputHelper::renderWindowD() const
 {
     return WOutputRenderWindowPrivate::get(renderWindow());
+}
+
+bool WOutputRenderWindowPrivate::releaseSamples(const QList<wlr_texture *> &textures)
+{
+    if (textures.isEmpty())
+        return true;
+
+    const bool batched = WRenderHelper::beginTextureBarrierBatch(m_renderer, true);
+    bool ok = true;
+    for (auto *texture : textures) {
+        const bool released = WRenderHelper::finishTextureSampling(rc(), m_renderer, texture,
+                                                                    "scenegraph-sample");
+        ok = released && ok;
+    }
+    if (batched)
+        ok = WRenderHelper::flushTextureBarrierBatch(rc(), m_renderer, "scenegraph-sample") && ok;
+    synchronizationFailed |= !ok;
+    return ok;
+}
+
+bool WOutputRenderWindowPrivate::releaseClientSamples()
+{
+    const bool ok = releaseSamples(clientSamples.keys());
+    clientSamples.clear();
+    return ok;
+}
+
+qsizetype WOutputRenderWindow::textureSamplingCheckpoint() const
+{
+    Q_D(const WOutputRenderWindow);
+    return d->passSamples.size();
+}
+
+bool WOutputRenderWindow::prepareTextureSampling(const QList<WSGTextureProvider *> &providers,
+                                                  QRhiTexture *target, bool unknownSamples)
+{
+    Q_D(WOutputRenderWindow);
+    const auto samples = unknownSamples ? WSGTextureProvider::providersForWindow(this) : providers;
+    if (samples.isEmpty())
+        return true;
+    const auto *targetBuffer = target ? WRenderHelper::lookupBuffer(target) : nullptr;
+    const bool batched = WRenderHelper::beginTextureBarrierBatch(d->m_renderer, false);
+    bool ok = true;
+    for (auto *provider : samples) {
+        if (!provider || provider->window() != this || !provider->hasTexture())
+            continue;
+        // hasTexture() and texture() may be virtual and forward to a proxy
+        // (CursorTextureProvider). Re-check the effective texture so a proxy
+        // without a committed buffer can never be dereferenced here.
+        auto *qtTexture = provider->texture();
+        if (!qtTexture)
+            continue;
+        auto *rhiTexture = qtTexture->rhiTexture();
+        if (!rhiTexture)
+            continue;
+        auto *buffer = provider->wlrBuffer();
+        if (target && (rhiTexture == target
+                       || (targetBuffer && (buffer == targetBuffer
+                                            || WRenderHelper::lookupBuffer(rhiTexture) == targetBuffer)))) {
+            // A conservative lookup can see the destination's own provider.
+            // An actual material binding to it would be a feedback loop.
+            if (providers.contains(provider))
+                ok = false;
+            continue;
+        }
+        auto *texture = provider->qwTexture();
+        if (!texture)
+            continue;
+        if (d->clientSamples.contains(texture) || d->passSamples.contains(texture))
+            continue;
+        if (!WRenderHelper::prepareTextureForSampling(renderControl(), d->m_renderer, texture,
+                                                       buffer, "scenegraph-sample")) {
+            ok = false;
+            break;
+        }
+        auto *client = d->collectClientSamples && !unknownSamples && buffer
+            ? wlr_client_buffer_get(buffer) : nullptr;
+        wlr_dmabuf_attributes attributes;
+        if (client && client->texture == texture && client->source
+            && wlr_buffer_get_dmabuf(client->source, &attributes)) {
+            // Only client-owned read-only images can span physical passes.
+            // Release them before capture/submit, even when recording fails.
+            d->clientSamples.insert(texture, {wlr_buffer_lock(buffer), wlr_buffer_unlock});
+        } else {
+            d->passSamples.append(texture);
+        }
+    }
+    if (batched && !WRenderHelper::flushTextureBarrierBatch(renderControl(), d->m_renderer,
+                                                           "scenegraph-sample")) {
+        d->synchronizationFailed = true;
+        ok = false;
+    }
+    return ok;
+}
+
+bool WOutputRenderWindow::finishTextureSampling(qsizetype checkpoint)
+{
+    Q_D(WOutputRenderWindow);
+    if (checkpoint == d->passSamples.size())
+        return true;
+    auto textures = d->passSamples.sliced(checkpoint);
+    d->passSamples.resize(checkpoint);
+    return d->releaseSamples(textures);
 }
 
 void OutputHelper::updateSceneDPR()
@@ -690,7 +877,8 @@ wlr_buffer *OutputHelper::render(WOutputBufferRenderer *renderer, uint32_t forma
 
 bool OutputHelper::isDirty() const
 {
-    if (bufferRenderer()->isDirty() || layerStateDirty || extraState() != nullptr)
+    if (bufferRenderer()->isDirty() || layerStateDirty || needsFullCommit
+        || m_cursorCommitPending || extraState() != nullptr)
         return true;
 
     for (auto *layer : std::as_const(m_layers)) {
@@ -723,7 +911,7 @@ static inline QRectF scaleRect(const QRectF &r, qreal xScale, qreal yScale) {
 void OutputHelper::inspectDirty()
 {
     auto *primary = bufferRenderer();
-    const QSize bufferSize = outputViewport()->output()->size();
+    const QSize bufferSize = pendingSize();
     const qreal dpr = devicePixelRatio();
     primary->setPixelSize(bufferSize);
     primary->setDevicePixelRatio(dpr);
@@ -836,6 +1024,13 @@ bool OutputHelper::updateLayerGeometry(LayerData *layer)
 
             // geometry relative source's parent
             noClipMapRect = QRectF(source->position(), source->size());
+            if (layerFlags & WOutputLayer::Cursor) {
+                auto *item = qobject_cast<WQuickCursor *>(source);
+                if (item && item->directLayerRendering() && item->cursor()) {
+                    noClipMapRect.moveTopLeft(source->parentItem()->mapFromGlobal(item->cursor()->position())
+                                             - item->hotSpot());
+                }
+            }
             mapRect = noClipMapRect;
         }
 
@@ -1030,7 +1225,12 @@ WOutputBufferRenderer *OutputHelper::afterRender(bool forceRender)
     }
 
     static bool noHardwareLayers = qEnvironmentVariableIsSet("WAYLIB_NO_HARDWARE_LAYERS");
-    const bool ok = !noHardwareLayers && WOutputHelper::testCommit(bufferRenderer()->currentBuffer(), layers);
+    wlr_drm_syncobj_timeline *probe = nullptr;
+    quint64 point = 0;
+    if (wlr_output_is_drm(output()) && !renderWindowD()->scanoutFenceDisabled)
+        WRenderHelper::vulkanFrameFenceProbe(renderWindow()->rhi(), &probe, &point);
+    const bool ok = !noHardwareLayers && !retryingLayersInSoftware()
+        && WOutputHelper::testCommit(bufferRenderer()->currentBuffer(), layers, probe, point);
     // Capture reads the primary buffer. Non-cursor layers must be composited
     // into it; cursor planes stay for software_cursor_locks.
     const bool captureLocked = output() && output()->attach_render_locks > 0;
@@ -1042,7 +1242,8 @@ WOutputBufferRenderer *OutputHelper::afterRender(bool forceRender)
     {
         // try fallback to cursor plane for the top layer
         auto topLayer = needsCompositeLayers.last();
-        if ((!outputViewport()->disableHardwareLayers() || topLayer->layer->forceLayer())
+        if (!retryingLayersInSoftware()
+            && (!outputViewport()->disableHardwareLayers() || topLayer->layer->forceLayer())
             && !(ok && layers.last().accepted)
             && (topLayer->layer->layer->flags() & WOutputLayer::Cursor)) {
             if (tryToHardwareCursor(topLayer)) {
@@ -1073,7 +1274,9 @@ WOutputBufferRenderer *OutputHelper::afterRender(bool forceRender)
         // Forced layers are the damage-highlight debug overlay and stay on
         // their own plane independently of capture.
         const bool pinToPrimary = isSoftwareCursor
-            || (captureLocked && !cursor && !layer->forceLayer());
+            || (captureLocked && !cursor && !layer->forceLayer())
+            || retryingLayersInSoftware()
+            || (cursor && m_cursorCommitFailed);
         // If hardware layers is disabled on this output viewport
         // and this layer doesn't want force layer, should fallback
         // to software composite.
@@ -1205,7 +1408,7 @@ WOutputBufferRenderer *OutputHelper::compositeLayers(const QList<LayerData*> lay
     // for the new QQuickItem
     renderWindowD()->updateDirtyNodes();
 
-    const QSize bufferSize = m_output->output()->size();
+    const QSize bufferSize = pendingSize();
     const qreal dpr = devicePixelRatio();
     m_layerCompositor->setPixelSize(bufferSize);
     m_layerCompositor->setDevicePixelRatio(dpr);
@@ -1231,18 +1434,14 @@ WOutputBufferRenderer *OutputHelper::compositeLayers(const QList<LayerData*> lay
 
 bool OutputHelper::commit(WOutputBufferRenderer *renderer)
 {
-    layerStateDirty = false;
-
     if (outputViewport()->offscreen()) {
         // Nothing is submitted to the output; like an uncommitted render,
         // the next real commit must present a full buffer.
-        if (renderer->currentBuffer())
-            needsFullCommit = true;
+        layerStateDirty = false;
         return true;
     }
 
-    wlr_buffer *buffer = renderer->currentBuffer();
-    bool ok = false;
+    wlr_buffer *buffer = renderer ? renderer->currentBuffer() : nullptr;
     if (buffer) {
         setBuffer(buffer);
 
@@ -1256,14 +1455,48 @@ bool OutputHelper::commit(WOutputBufferRenderer *renderer)
             bufferDamage &= QRect(QPoint(), renderer->pixelSize());
             setDamage(bufferDamage);
         }
-        ok = WOutputHelper::commit();
-        if (ok)
-            needsFullCommit = false;
-    } else {
-        ok = WOutputHelper::commit();
     }
 
+    if (!prepareCommit() || !m_output)
+        return false;
+
+    // Bind feedback to this image/sequence; a failed commit must not mark
+    // feedback for an unrelated buffer that happens to commit afterwards.
+    const quint32 sequence = output()->commit_seq + 1;
+    if (buffer && renderWindowD()->presentation) {
+        auto &feedback = m_feedback[sequence];
+        for (const auto &surface : std::as_const(renderWindowD()->paintedSurfaces)) {
+            if (surface && surface->handle() && surface->framePacingOutput() == m_output->output()) {
+                if (auto *item = wlr_presentation_surface_sampled(surface->handle()))
+                    feedback.emplaceBack(item, wlr_presentation_feedback_destroy);
+            }
+        }
+        if (feedback.isEmpty())
+            m_feedback.remove(sequence);
+    }
+
+    bool accepted = false;
+    const bool ok = commitPrepared(buffer, &accepted);
+    if (!accepted)
+        m_feedback.remove(sequence);
+    if (ok && m_output) {
+        layerStateDirty = false;
+        m_cursorCommitPending = false;
+        if (accepted)
+            needsFullCommit = false;
+    }
     return ok;
+}
+
+void OutputHelper::present(wlr_output_event_present *event)
+{
+    const auto feedback = m_feedback.take(event->commit_seq);
+    if (feedback.isEmpty() || !event->presented)
+        return;
+    auto presented = wlr_presentation_event{};
+    wlr_presentation_event_from_output(&presented, event);
+    for (const auto &item : feedback)
+        wlr_presentation_feedback_send_presented(item.get(), &presented);
 }
 
 bool OutputHelper::tryToHardwareCursor(const LayerData *layer)
@@ -1280,6 +1513,8 @@ bool OutputHelper::tryToHardwareCursor(const LayerData *layer)
             if (set_cursor)
                 set_cursor(output(), buffer, 0, 0);
             m_hardwareCursorRenderComplete = false;
+            m_hardwareCursorSource = nullptr;
+            m_pendingCursor.reset();
             return true;
         }
 
@@ -1393,6 +1628,14 @@ bool OutputHelper::tryToHardwareCursor(const LayerData *layer)
 
         const auto hotSpot = layer->renderMatrix.map(layer->layer->layer->cursorHotSpot()
                                                      * devicePixelRatio()).toPoint();
+        if (renderWindow()->rhi() && renderWindow()->rhi()->backend() == QRhi::Vulkan) {
+            if (!buffer || m_cursorCommitFailed || !moveHardwareCursor(layer, hotSpot))
+                return false;
+            m_hardwareCursorSource = qobject_cast<WQuickCursor *>(layer->layer->layer->parent());
+            m_cursorHotSpot = hotSpot;
+            m_pendingCursor.reset(wlr_buffer_lock(buffer));
+            return true;
+        }
         if (!set_cursor(output(), buffer, hotSpot.x(), hotSpot.y())) {
             break;
         } else {
@@ -1400,16 +1643,7 @@ bool OutputHelper::tryToHardwareCursor(const LayerData *layer)
             resetGlState();
         }
 
-        const auto pos = layer->mapToOutput.topLeft() + hotSpot;
-        wlr_box cleanTransform {.x = pos.x(), .y = pos.y(), .width = 0, .height = 0};
-        const auto outputSize = outputViewport()->output()->size();
-        // the layer->mapRect has been transform in renderLayer, but
-        // wlroot's move_cursor also will transform the cursor's position.
-        // so revert transform here.
-        wlr_box_transform(&cleanTransform, &cleanTransform,
-                          output()->transform,
-                          outputSize.width(), outputSize.height());
-        if (!move_cursor(output(), cleanTransform.x, cleanTransform.y)) {
+        if (!moveHardwareCursor(layer, hotSpot)) {
             break;
         }
 
@@ -1418,6 +1652,55 @@ bool OutputHelper::tryToHardwareCursor(const LayerData *layer)
 
     resetGlState();
 
+    return false;
+}
+
+bool OutputHelper::moveHardwareCursor(const LayerData *layer, const QPoint &hotSpot)
+{
+    const auto pos = layer->mapToOutput.topLeft() + hotSpot;
+    wlr_box box {.x = pos.x(), .y = pos.y(), .width = 0, .height = 0};
+    // The backend applies the inverse output transform to cursor positions.
+    wlr_box_transform(&box, &box, output()->transform, output()->width, output()->height);
+    return output()->impl->move_cursor(output(), box.x, box.y);
+}
+
+bool OutputHelper::moveHardwareCursor(WQuickCursor *cursor)
+{
+    if (!output() || !wlr_output_is_drm(output()) || output()->software_cursor_locks
+        || !m_hardwareCursorRenderComplete || cursor != m_hardwareCursorSource
+        || m_pendingCursor || m_cursorRenderer || (isDirty() && !m_cursorCommitPending)) {
+        return false;
+    }
+    for (auto *layer : std::as_const(m_layers)) {
+        if (layer->mapFrom || layer->layer->layer->parent() != cursor)
+            continue;
+        const QRect previous = layer->mapToOutput;
+        updateLayerGeometry(layer);
+        // A change in clipping requires a freshly rendered cursor buffer.
+        if (previous.size() != layer->mapToOutput.size() || layer->mapRect != layer->noClipMapRect
+            || !moveHardwareCursor(layer, m_cursorHotSpot)) {
+            return false;
+        }
+        m_cursorCommitPending = true;
+        scheduleFrame();
+        return true;
+    }
+    return false;
+}
+
+bool OutputHelper::flushHardwareCursor()
+{
+    if (!m_pendingCursor)
+        return true;
+    auto buffer = std::move(m_pendingCursor);
+    if (auto *out = output();
+        out && out->impl->set_cursor(out, buffer.get(), m_cursorHotSpot.x(), m_cursorHotSpot.y())) {
+        m_hardwareCursorRenderComplete = true;
+        return true;
+    }
+    m_cursorCommitFailed = true;
+    if (output())
+        tryToHardwareCursor(nullptr);
     return false;
 }
 
@@ -1471,8 +1754,11 @@ void WOutputRenderWindowPrivate::init()
         animationDriver->install();
     }
 
-    if (QSGRendererInterface::isApiRhiBased(graphicsApi()))
-        initRCWithRhi();
+    if (QSGRendererInterface::isApiRhiBased(graphicsApi()) && !initRCWithRhi()) {
+        Q_EMIT q->sceneGraphError(QQuickWindow::ContextNotAvailable,
+                                  QStringLiteral("Cannot initialize the compositor QRhi"));
+        return;
+    }
     Q_ASSERT(context);
     q->create();
     rc()->m_renderWindow = q;
@@ -1499,8 +1785,7 @@ void WOutputRenderWindowPrivate::init()
     // TODO: Get damage regions from the Qt, and use WOutputDamage::add instead of WOutput::update.
     // sceneChanged: polish+sync then inspect which outputs need a frame.
     // renderRequested: SG already in sync, only redraw/present (Qt: no sync()).
-    bool ok = QObject::connect(rc(), SIGNAL(renderRequested()),
-                               q, SLOT(requestInspectScene()));
+    bool ok = QObject::connect(rc(), SIGNAL(renderRequested()), q, SLOT(requestRenderJobs()));
     Q_ASSERT(ok);
     QObject::connect(rc(), &QQuickRenderControl::sceneChanged,
                      q, [this] {
@@ -1531,15 +1816,6 @@ void WOutputRenderWindowPrivate::init(OutputHelper *helper)
     }
 }
 
-[[maybe_unused]] inline static QByteArrayList fromCStyleList(size_t count, const char **list) {
-    QByteArrayList al;
-    al.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-        al.append(list[i]);
-    }
-    return al;
-}
-
 bool WOutputRenderWindowPrivate::initRCWithRhi()
 {
     W_Q(WOutputRenderWindow);
@@ -1547,9 +1823,10 @@ bool WOutputRenderWindowPrivate::initRCWithRhi()
     QQuickRenderControlPrivate *rcd = QQuickRenderControlPrivate::get(rc());
     QSGRhiSupport *rhiSupport = QSGRhiSupport::instance();
 
-// sanity check for Vulkan
 #ifdef ENABLE_VULKAN_RENDER
     if (rhiSupport->rhiBackend() == QRhi::Vulkan) {
+        if (!WRenderHelper::isVulkanRenderer(m_renderer))
+            return false;
         vkInstance.reset(new QVulkanInstance());
 
         auto phdev = wlr_vk_renderer_get_physical_device(m_renderer);
@@ -1558,10 +1835,9 @@ bool WOutputRenderWindowPrivate::initRCWithRhi()
 
         auto instance = wlr_vk_renderer_get_instance(m_renderer);
         vkInstance->setVkInstance(instance);
-        //        vkInstance->setExtensions(fromCStyleList(vkRendererAttribs.extension_count, vkRendererAttribs.extensions));
-        //        vkInstance->setLayers(fromCStyleList(vkRendererAttribs.layer_count, vkRendererAttribs.layers));
         vkInstance->setApiVersion({1, 1, 0});
-        vkInstance->create();
+        if (!vkInstance->create())
+            return false;
         q->setVulkanInstance(vkInstance.data());
 
         auto gd = QQuickGraphicsDevice::fromDeviceObjects(phdev, dev, queue_family);
@@ -1584,8 +1860,11 @@ bool WOutputRenderWindowPrivate::initRCWithRhi()
         return false;
     }
 
-    QOffscreenSurface *offscreenSurface = new QW::OffscreenSurface(nullptr, q);
-    offscreenSurface->create();
+    QOffscreenSurface *offscreenSurface = nullptr;
+    if (rhiSupport->rhiBackend() == QRhi::OpenGLES2) {
+        offscreenSurface = new QW::OffscreenSurface(nullptr, q);
+        offscreenSurface->create();
+    }
 
     QSGRhiSupport::RhiCreateResult result = rhiSupport->createRhi(q, offscreenSurface);
     if (!result.rhi) {
@@ -1602,6 +1881,10 @@ bool WOutputRenderWindowPrivate::initRCWithRhi()
     Q_ASSERT(rcd->rhi == result.rhi);
     Q_ASSERT(!swapchain);
 
+    if (rhiSupport->rhiBackend() == QRhi::Vulkan) {
+        WRenderHelper::addVulkanTeardownSweep(rcd->rhi, rcd->rhi);
+        WVulkanTrace::activate(true);
+    }
     return true;
 }
 
@@ -1657,6 +1940,14 @@ void WOutputRenderWindowPrivate::requestInspectScene()
         }, Qt::QueuedConnection);
 }
 
+void WOutputRenderWindowPrivate::requestRenderJobs()
+{
+    // QQuickWindow::update() also drives grabs and render jobs. They need one
+    // real begin/sync/render cycle even when the output has no scene damage.
+    renderJobsRequested = true;
+    requestInspectScene();
+}
+
 // ###: QQuickAnimatorController::advance symbol not export
 static bool QQuickAnimatorController_advance(QQuickAnimatorController *ac)
 {
@@ -1701,20 +1992,37 @@ void WOutputRenderWindowPrivate::inspectSceneAndScheduleFrames(OutputHelper *cur
     if (animationDriver->isRunning())
         animationDriver->advance(); // maybe make sceneGraphNeedsSync to true
 
-    if (sceneGraphNeedsSync) {
+    if (sceneGraphNeedsSync || renderJobsRequested) {
         inspectSceneStage = InspectSceneStage::BeforePolishItems;
         rc()->polishItems();
         inspectSceneStage = InspectSceneStage::AfterPolishItems;
 
-        if (rhi)
-            rc()->beginFrame();
+        const bool vulkan = rhi && rhi->backend() == QRhi::Vulkan;
+        const QScopedValueRollback activeWindow(s_vulkanRenderWindow, vulkan ? q : nullptr);
+        if (rhi && !rc()->beginFrameChecked()) {
+            inspectSceneStage = InspectSceneStage::EndInspect;
+            if (rhi->isDeviceLost() || ++beginFailures >= 5) {
+                renderEnabled = false;
+                Q_EMIT q->sceneGraphError(QQuickWindow::ContextNotAvailable,
+                                          QStringLiteral("Cannot begin Qt Quick scene synchronization"));
+            } else {
+                requestInspectScene();
+            }
+            return;
+        }
+        beginFailures = 0;
 
         inspectSceneStage = InspectSceneStage::BeforeSync;
         rc()->sync();
         inspectSceneStage = InspectSceneStage::AfterSync;
 
-        if (rhi)
-            rc()->endFrame();
+        if (rhi && !rc()->endFrameChecked()) {
+            inspectSceneStage = InspectSceneStage::EndInspect;
+            renderEnabled = false;
+            Q_EMIT q->sceneGraphError(QQuickWindow::ContextNotAvailable,
+                                      QStringLiteral("Cannot submit Qt Quick scene synchronization"));
+            return;
+        }
         resetGlState();
         if (glContext)
             glContext->doneCurrent();
@@ -1732,6 +2040,14 @@ void WOutputRenderWindowPrivate::inspectSceneAndScheduleFrames(OutputHelper *cur
         helper->inspectDirty();
         if (helper != currentFrameOutput && helper->isDirty())
             helper->scheduleFrame();
+    }
+    if (renderJobsRequested && !currentFrameOutput) {
+        for (auto *helper : std::as_const(outputs)) {
+            if (helper->output() && helper->willBeEnabled()) {
+                wlr_output_update_needs_frame(helper->output());
+                break;
+            }
+        }
     }
 }
 
@@ -1765,9 +2081,14 @@ void WOutputRenderWindowPrivate::render(OutputHelper *helper, bool doCommit)
         // not retrigger inspection.
         if (inspectSceneStage == InspectSceneStage::RequestPosted)
             inspectSceneAndScheduleFrames(helper);
+        if (!renderEnabled || !helper->output())
+            break;
+
+        if (helper->outputViewport()->devicePixelRatio() < helper->outputViewport()->output()->scale())
+            helper->inspectDirty();
 
         const bool dirty = helper->isDirty();
-        if (!helper->needsFrame() && Q_UNLIKELY(!dirty))
+        if (!helper->needsFrame() && !renderJobsRequested && Q_UNLIKELY(!dirty))
             break;
 
         doRender(helper, doCommit && (dirty || helper->needsFrame()));
@@ -1793,42 +2114,114 @@ void WOutputRenderWindowPrivate::doRender(OutputHelper *helper, bool doCommit, b
     Q_ASSERT(inspectSceneStage < InspectSceneStage::BeginInspect);
 
     inRendering = true;
+    renderJobsRequested = false;
     [[maybe_unused]] auto cleanup = qScopeGuard([this] { inRendering = false; });
 
     W_Q(WOutputRenderWindow);
+    const bool vulkan = rhi && rhi->backend() == QRhi::Vulkan;
+    const bool useFence = vulkan && doCommit && wlr_output_is_drm(helper->output())
+        && !scanoutFenceDisabled && !helper->extraState()
+        && !helper->outputViewport()->offscreen()
+        && WRenderHelper::ensureVulkanFrameFence(rhi, m_renderer);
+    frameFailed = false;
+    synchronizationFailed = false;
+    captureNeedsCompletion = false;
+    paintedSurfaces.clear();
+    const QScopedValueRollback activeWindow(s_vulkanRenderWindow, vulkan ? q : nullptr);
+    helper->snapshotFrameConfig(helper->outputViewport());
 
-    if (rhi)
-        rc()->beginFrame();
+    if (rhi && !rc()->beginFrameChecked(useFence)) {
+        frameFailed = true;
+        helper->resetState();
+        helper->markFullDamage();
+        if (rhi->isDeviceLost() || ++beginFailures >= 5) {
+            renderEnabled = false;
+            helper->rejectPendingCommit();
+            Q_EMIT q->sceneGraphError(QQuickWindow::ContextNotAvailable,
+                                      QStringLiteral("Cannot begin the compositor frame"));
+        } else {
+            helper->update();
+        }
+        return;
+    }
+    beginFailures = 0;
+
+    if (vulkan) {
+        WVulkanTrace::beginFrame(q);
+        WRenderHelper::resetVulkanFrameAliasLists(m_renderer);
+        if (!stageBatchDisabled) {
+            if (WRenderHelper::beginTextureSyncBatch(rc(), m_renderer, !stageQueueVerified)) {
+                if (!stageQueueVerified)
+                    WRenderHelper::setStageAsyncEnabled(m_renderer, true);
+                stageQueueVerified = true;
+            } else {
+                stageBatchDisabled = true;
+                WRenderHelper::setStageAsyncEnabled(m_renderer, false);
+            }
+        }
+    }
 
     Q_EMIT q->beforeRendering();
     runAndClearJobs(&beforeRenderingJobs);
 
-    Q_ASSERT(helper->outputViewport()->output()->scale() <= helper->outputViewport()->devicePixelRatio());
-    const auto &format = helper->output()->render_format;
-
-    auto *primaryRenderer = helper->bufferRenderer();
-    const bool primaryReady = helper->render(primaryRenderer, format,
-                   forceRender ? WOutputBufferRenderer::RenderFlags(WOutputBufferRenderer::ForceRender)
-                               : WOutputBufferRenderer::RenderFlags(),
-                   helper->outputViewport()->colorLoadPolicy());
-
-    // A reused buffer has empty flush/render regions; do not feed the
-    // previous frame's damage to the highlight overlay a second time.
-    if (primaryRenderer->currentBuffer()
-        && (!primaryRenderer->lastFlushRegion().isEmpty()
-            || !primaryRenderer->lastRenderRegion().isEmpty())) {
-        helper->addHighlightFrame(primaryRenderer);
+    QPointer<WOutputBufferRenderer> primaryRenderer, bufferRenderer;
+    if (helper->output() && helper->willBeEnabled() && !frameFailed) {
+        presentationOutput = doCommit && !helper->outputViewport()->offscreen()
+            ? helper->outputViewport()->output() : nullptr;
+        collectClientSamples = vulkan;
+        primaryRenderer = helper->bufferRenderer();
+        const auto renderFlags = forceRender
+            ? WOutputBufferRenderer::RenderFlags(WOutputBufferRenderer::ForceRender)
+            : WOutputBufferRenderer::RenderFlags();
+        const bool primaryReady = helper->render(primaryRenderer, helper->output()->render_format, renderFlags,
+                                                  helper->outputViewport()->colorLoadPolicy()) != nullptr;
+        if (primaryReady) {
+            // A reused buffer has empty flush/render regions; do not feed the
+            // previous frame's damage to the highlight overlay a second time.
+            if (primaryRenderer->currentBuffer()
+                && (!primaryRenderer->lastFlushRegion().isEmpty()
+                    || !primaryRenderer->lastRenderRegion().isEmpty())) {
+                helper->addHighlightFrame(primaryRenderer);
+            }
+            bufferRenderer = helper->afterRender(forceRender);
+        } else {
+            frameFailed = true;
+        }
+        presentationOutput = nullptr;
+        collectClientSamples = false;
+        releaseClientSamples();
     }
-
-    WOutputBufferRenderer *bufferRenderer = primaryReady || helper->extraState()
-        ? helper->afterRender(forceRender) : nullptr;
     rendererList.clear();
 
     Q_EMIT q->afterRendering();
     runAndClearJobs(&afterRenderingJobs);
 
+    if (vulkan) {
+        q->finishTextureSampling(0);
+        synchronizationFailed |= !WRenderHelper::flushTextureSyncBatch(m_renderer);
+    }
     if (rhi)
-        rc()->endFrame();
+        synchronizationFailed |= !rc()->endFrameChecked(useFence);
+
+    bool asyncCommit = false;
+    if (vulkan && !synchronizationFailed) {
+        wlr_drm_syncobj_timeline *timeline = nullptr;
+        quint64 point = 0;
+        // Qt submits without waiting. CPU consumers, nested outputs and a
+        // cursor upload without a plane fence need completion before commit.
+        asyncCommit = useFence && !frameFailed && !captureNeedsCompletion
+            && bufferRenderer && bufferRenderer->currentBuffer() && helper->output()
+            && !helper->m_pendingCursor && !helper->output()->attach_render_locks
+            && WRenderHelper::lastVulkanFrameFence(rhi, &timeline, &point);
+        if (asyncCommit)
+            helper->setWaitTimeline(timeline, point);
+        else
+            synchronizationFailed |= rhi->finish() != QRhi::FrameOpSuccess;
+        if (!frameFailed && !synchronizationFailed && doCommit)
+            frameFailed = !helper->flushHardwareCursor();
+    }
+    frameFailed |= synchronizationFailed;
+    helper->m_pendingCursor.reset();
 
     // prevent gles2-render exception in wlroots.
     // wlroots may have render operations after commit, so do
@@ -1839,19 +2232,31 @@ void WOutputRenderWindowPrivate::doRender(OutputHelper *helper, bool doCommit, b
     QList<QPointer<WOutput>> committedOutputs;
 
     bool didCommit = false;
-    if (Q_LIKELY(doCommit && bufferRenderer)) {
+    if (doCommit && !frameFailed && helper->output()) {
         didCommit = helper->commit(bufferRenderer);
         if (didCommit)
             committedOutputs.append(helper->outputViewport()->output());
+        else if (asyncCommit) {
+            scanoutFenceDisabled = true;
+            WRenderHelper::disableVulkanFrameFence(rhi);
+            if (rhi->finish() != QRhi::FrameOpSuccess)
+                synchronizationFailed = true;
+        }
     }
 
     const bool rendered = bufferRenderer && bufferRenderer->currentBuffer();
+    if (frameFailed && primaryRenderer && primaryRenderer->currentBuffer())
+        primaryRenderer->discardRender();
+    if (bufferRenderer && bufferRenderer != primaryRenderer && frameFailed)
+        bufferRenderer->discardRender();
     if (bufferRenderer)
         bufferRenderer->endRender();
+    else if (primaryRenderer && primaryRenderer->currentBuffer())
+        primaryRenderer->endRender();
 
     // endRender() consumes the viewport damage. If the rendered buffer was
     // not committed, the next commit must present a buffer with full damage.
-    if (rendered && !didCommit)
+    if (rendered && !didCommit && helper->outputViewport() && !helper->outputViewport()->offscreen())
         helper->needsFullCommit = true;
     // The layer compositor is an internal pass that is not damage
     // tracked, so its lastFlushRegion() is always full: feeding it to
@@ -1859,6 +2264,16 @@ void WOutputRenderWindowPrivate::doRender(OutputHelper *helper, bool doCommit, b
     // doing so on every frame. The primary pass already carries the
     // scene damage that drives the layers, and is recorded above.
     helper->resetState();
+    if (helper->output() && (frameFailed || (doCommit && !didCommit))) {
+        if (synchronizationFailed) {
+            helper->rejectPendingCommit();
+        } else {
+            helper->markFullDamage();
+            helper->update();
+        }
+    }
+    if (vulkan)
+        runAndClearJobs(&afterSwapJobs);
 
     resetGlState();
 
@@ -1872,6 +2287,13 @@ void WOutputRenderWindowPrivate::doRender(OutputHelper *helper, bool doCommit, b
 
     inRendering = false;
     Q_EMIT q->renderEnd(committedOutputs);
+    if (vulkan)
+        WVulkanTrace::endFrame(q, committedOutputs.size());
+    if (synchronizationFailed) {
+        renderEnabled = false;
+        Q_EMIT q->sceneGraphError(QQuickWindow::ContextNotAvailable,
+                                  QStringLiteral("Cannot complete the compositor frame"));
+    }
 }
 
 static QQuickRenderControl *createOutputRenderControl()
@@ -1921,13 +2343,27 @@ WOutputRenderWindow::~WOutputRenderWindow()
     qGuiApp->removeEventFilter(this);
 
     renderControl()->disconnect(this);
+    auto *renderRhi = rhi();
+    const bool vulkan = renderRhi && renderRhi->backend() == QRhi::Vulkan;
+    if (vulkan) {
+        renderRhi->finish();
+        WRenderHelper::resetVulkanFrameFence(renderRhi);
+    }
     renderControl()->invalidate();
     // Blit RHI managers are QObject children of this window and import the
     // RenderControl-owned GL context. Destroy them here, before
     // delete renderControl() frees that context. Otherwise QRhi::~QRhi()
     // makeCurrent() SIGSEGVs during QObject::deleteChildren().
     WRenderBufferNode::destroyWindowDataManagers(this);
+    if (vulkan) {
+        // Scene graph invalidation can queue more texture cleanup jobs.
+        // Run them before destroying the QRhi their textures belong to.
+        d->runAndClearJobs(&d->afterSwapJobs);
+        WRenderHelper::finishVulkanRetirements(renderRhi);
+    }
     delete renderControl();
+    if (vulkan)
+        WRenderHelper::flushDeferredVulkanCleanups();
 }
 
 void WOutputRenderWindow::setDamageTrackingEnabled(bool enabled)
@@ -2193,7 +2629,7 @@ void WOutputRenderWindow::requestBufferNodeDump(const QString &dir, QQuickItem *
                       QQuickWindow::AfterRenderingStage);
 
     W_D(WOutputRenderWindow);
-    d->requestInspectScene();
+    d->requestRenderJobs();
 }
 
 void WOutputRenderWindow::init(wlr_renderer *renderer, wlr_allocator *allocator)
@@ -2243,12 +2679,83 @@ bool WOutputRenderWindow::inRendering() const
     return d->inRendering;
 }
 
+bool WOutputRenderWindow::frameRenderingFailed() const
+{
+    Q_D(const WOutputRenderWindow);
+    return d->frameFailed || d->synchronizationFailed;
+}
+
+void WOutputRenderWindow::requireCaptureCompletion()
+{
+    Q_D(WOutputRenderWindow);
+    d->captureNeedsCompletion = true;
+}
+
+void WOutputRenderWindow::retrySurfaceImport(QQuickItem *item)
+{
+    Q_D(WOutputRenderWindow);
+    if (d->inRendering)
+        d->frameFailed = true;
+    // Do not let sync consume the retry while traversing the dirty list.
+    QMetaObject::invokeMethod(item, &QQuickItem::update, Qt::QueuedConnection);
+}
+
+void WOutputRenderWindow::setPresentation(WPresentation *presentation)
+{
+    Q_D(WOutputRenderWindow);
+    d->presentation = presentation;
+}
+
+bool WOutputRenderWindow::needsSurfaceDrawCallback(WSurface *surface) const
+{
+    Q_D(const WOutputRenderWindow);
+    return WVulkanTrace::enabled() || (d->presentation && d->presentation->hasFeedbackForSurface(surface));
+}
+
+void WOutputRenderWindow::markSurfaceTexturedForPresentation(WSurface *surface)
+{
+    Q_D(WOutputRenderWindow);
+    if (d->presentation && d->presentationOutput && surface
+        && surface->framePacingOutput() == d->presentationOutput
+        && !d->paintedSurfaces.contains(surface)) {
+        d->paintedSurfaces.append(surface);
+    }
+}
+
+bool WOutputRenderWindow::tryMoveHardwareCursor(WOutput *output, QQuickItem *cursorItem)
+{
+    Q_D(WOutputRenderWindow);
+    auto *cursor = qobject_cast<WQuickCursor *>(cursorItem);
+    for (auto *helper : std::as_const(d->outputs)) {
+        if (helper->WOutputHelper::output() != output)
+            continue;
+        if (cursor && helper->moveHardwareCursor(cursor))
+            return true;
+        helper->update();
+    }
+    return false;
+}
+
+void WOutputRenderWindow::invalidateOutputContents()
+{
+    Q_D(WOutputRenderWindow);
+    if (d->inRendering)
+        d->frameFailed = true;
+    for (auto *helper : std::as_const(d->outputs)) {
+        helper->markFullDamage();
+        helper->needsFullCommit = true;
+        if (d->renderEnabled)
+            helper->update();
+    }
+}
+
 void WOutputRenderWindow::setRenderEnabled(bool enabled) {
     Q_D(WOutputRenderWindow);
 
     if (d->renderEnabled == enabled)
         return;
     d->renderEnabled = enabled;
+    invalidateOutputContents();
     if (d->renderEnabled)
         d->requestInspectScene();
 }

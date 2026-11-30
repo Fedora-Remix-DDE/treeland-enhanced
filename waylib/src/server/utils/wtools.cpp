@@ -120,6 +120,7 @@ QImage::Format WTools::toImageFormat(uint32_t drmFormat)
         return QImage::Format_RGB888;
     case DRM_FORMAT_XRGB8888:
         return QImage::Format_RGB32;
+    case DRM_FORMAT_XBGR8888: // byte-ordered R,G,B,X on readback
     case DRM_FORMAT_RGBX8888:
         return QImage::Format_RGBX8888;
     case DRM_FORMAT_ARGB8888:
@@ -128,8 +129,6 @@ QImage::Format WTools::toImageFormat(uint32_t drmFormat)
         return QImage::Format_RGBA8888;
     case DRM_FORMAT_ABGR8888:
         return QImage::Format_RGBA8888_Premultiplied;
-    case DRM_FORMAT_XBGR8888:
-        return QImage::Format_RGBX8888;
     case DRM_FORMAT_XRGB2101010:
         return QImage::Format_RGB30;
     case DRM_FORMAT_BGRX1010102:

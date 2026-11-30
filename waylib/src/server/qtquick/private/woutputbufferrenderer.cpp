@@ -4,6 +4,10 @@
 #include "woutputbufferrenderer_p.h"
 #include "wayliblogging.h"
 #include "woutput.h"
+#include "woutputhelper.h"
+#include "woutputrenderwindow.h"
+#include "woutputviewport.h"
+#include "wrenderhelper.h"
 #include "wsgbatchrenderer_p.h"
 #include "wsgdamagetracker_p.h"
 
@@ -34,7 +38,21 @@ WOutputBufferRenderer::WOutputBufferRenderer(QQuickItem *parent)
 {
 }
 
-WOutputBufferRenderer::~WOutputBufferRenderer() = default;
+WOutputBufferRenderer::~WOutputBufferRenderer()
+{
+    retireSwapchain(m_swapchain.release());
+}
+
+void WOutputBufferRenderer::retireSwapchain(wlr_swapchain *swapchain)
+{
+    if (!swapchain)
+        return;
+
+    invalidateRenderBuffers();
+    std::shared_ptr<wlr_swapchain> retired(swapchain, wlr_swapchain_destroy);
+    if (window() && window()->rhi() && window()->rhi()->backend() == QRhi::Vulkan)
+        WRenderHelper::retireVulkanResource(window()->rhi(), [retired] {});
+}
 
 const wlr_damage_ring *WOutputBufferRenderer::damageRing() const
 {
@@ -74,6 +92,7 @@ wlr_buffer *WOutputBufferRenderer::render(uint32_t format, RenderFlags flags,
 
     const uint32_t previousFormat = m_swapchain ? m_swapchain->format.format : DRM_FORMAT_INVALID;
     const auto *previousSwapchain = m_swapchain.get();
+    wlr_swapchain *replaced = nullptr;
 
     // configure swapchain
     if (flags.testFlag(RenderFlag::DontConfigureSwapchain)) {
@@ -85,16 +104,18 @@ wlr_buffer *WOutputBufferRenderer::render(uint32_t format, RenderFlags flags,
 
         if (!m_swapchain || QSize(m_swapchain->width, m_swapchain->height) != targetSize
             || m_swapchain->format.format != renderFormat->format) {
-            m_swapchain.reset(wlr_swapchain_create(output()->allocator(), targetSize.width(),
-                                                   targetSize.height(), renderFormat));
-            if (!m_swapchain)
+            auto *sc = wlr_swapchain_create(output()->allocator(), targetSize.width(),
+                                             targetSize.height(), renderFormat);
+            if (!sc)
                 return nullptr;
+            replaced = m_swapchain.release();
+            m_swapchain.reset(sc);
         }
     } else if (flags.testFlag(RenderFlag::UseCursorFormats)) {
         // The configure helpers take a wlr_swapchain**; hand ownership out
         // temporarily and take it back (possibly a new swapchain) afterwards.
         wlr_swapchain *sc = m_swapchain.release();
-        bool ok = output()->configureCursorSwapchain(targetSize, format, &sc);
+        bool ok = output()->configureCursorSwapchain(targetSize, format, &sc, &replaced);
         if (!ok) {
             m_swapchain.reset(sc);
             return nullptr;
@@ -102,14 +123,24 @@ wlr_buffer *WOutputBufferRenderer::render(uint32_t format, RenderFlags flags,
         m_swapchain.reset(sc);
     } else {
         wlr_swapchain *sc = m_swapchain.release();
+        auto *renderWindow = qobject_cast<WOutputRenderWindow *>(window());
+        WOutputHelper::ExtraState pending = nullptr;
+        if (renderWindow) {
+            if (auto *viewport = qobject_cast<WOutputViewport *>(parentItem())) {
+                if (auto *helper = renderWindow->getOutputHelper(viewport))
+                    pending = helper->extraState();
+            }
+        }
         bool ok = output()->configurePrimarySwapchain(targetSize, format, &sc,
-                                                      !flags.testFlag(DontTestSwapchain));
+                                                       !flags.testFlag(DontTestSwapchain),
+                                                       &replaced, pending.get());
         if (!ok) {
             m_swapchain.reset(sc);
             return nullptr;
         }
         m_swapchain.reset(sc);
     }
+    retireSwapchain(replaced);
     if (m_swapchain.get() != previousSwapchain || m_swapchain->format.format != previousFormat)
         markFullDamage();
 

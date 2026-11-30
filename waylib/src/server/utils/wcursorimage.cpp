@@ -679,7 +679,7 @@ void WCursorImage::setCursorTheme(const QByteArray &name, uint32_t size)
             wlr_xcursor_manager_create(themeName.constData(), themeSize),
             wlr_xcursor_manager_destroy);
 
-    bool theme_loaded = wlr_xcursor_manager_load(d->manager.get(), d->scale);
+    const bool theme_loaded = d->manager && wlr_xcursor_manager_load(d->manager.get(), d->scale);
     if (!theme_loaded)
         qCCritical(lcWlCursorImage) << "Can't load cursor theme:" << name << ", size:" << size;
 

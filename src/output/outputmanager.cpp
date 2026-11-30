@@ -1107,6 +1107,8 @@ Output *OutputManager::createNormalOutput(WAYLIB_SERVER_NAMESPACE::WOutput *outp
     // is a configuration change. The native enabled flag is not: DPMS flips it
     // without taking the output out of the desktop.
     connect(result, &Output::activeChanged, this, &OutputManager::configurationChanged);
+    // NVIDIA keeps the cursor composited through the QML canvas on every
+    // renderer, including the Vulkan one, instead of using the DRM cursor plane.
     auto *platform = WaylandServer::instance()->graphicsPlatform();
     if (platform && platform->isNvidia()) {
         result->outputItem()->setProperty("forceSoftwareCursor", true);
@@ -1283,7 +1285,7 @@ bool OutputManager::testOutputState(const WAYLIB_SERVER_NAMESPACE::WOutputState 
             newState.get(), static_cast<wl_output_transform>(state.transform));
         wlr_output_state_set_scale(newState.get(), state.scale);
     }
-    return wlr_output_test_state(state.output->handle(), newState.get());
+    return state.output->testState(newState.get());
 }
 
 QList<SurfaceWrapper *> OutputManager::workspaceSurfaces(Output *filterOutput) const

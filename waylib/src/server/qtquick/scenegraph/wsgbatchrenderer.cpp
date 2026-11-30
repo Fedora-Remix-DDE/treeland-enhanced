@@ -13,12 +13,19 @@
 #include "wsgdamagenode_p.h"
 #include "wsgdamagetracker_p.h"
 #include "wsgimagenode_p.h"
+#include "wsgdrawcallback_p.h"
 #include "woutputrenderwindow.h"
+#include "wsgtextureprovider.h"
 #include "private/wprivateaccessor_p.h"
 
 #include <qmath.h>
 
+#include <QtCore/QAtomicInt>
 #include <QtCore/QElapsedTimer>
+#include <QtCore/QGlobalStatic>
+#include <QtCore/QHash>
+#include <QtCore/QMutex>
+#include <QtCore/QScopedValueRollback>
 #include <QtCore/QtNumeric>
 
 #include <QtGui/QGuiApplication>
@@ -206,6 +213,63 @@ quint8 wsgNodeMutabilityGroup(const QSGNode *node)
 #endif
 }
 
+
+namespace {
+
+struct TextureDrawCallbackRegistry
+{
+    QMutex mutex;
+    QHash<const QSGNode *, TextureDrawCallbackEntry> callbacks;
+    QAtomicInt count{0};
+};
+
+Q_GLOBAL_STATIC(TextureDrawCallbackRegistry, s_nodeDrawCallbacks)
+
+} // namespace
+
+void registerNodeDrawCallback(QSGNode *node,
+                              QSGTexture *texture,
+                              TextureDrawCallback callback,
+                              void *userData)
+{
+    if (!node || !texture || !callback)
+        return;
+
+    QMutexLocker locker(&s_nodeDrawCallbacks->mutex);
+    if (!s_nodeDrawCallbacks->callbacks.contains(node))
+        s_nodeDrawCallbacks->count.fetchAndAddRelaxed(1);
+    s_nodeDrawCallbacks->callbacks.insert(node, {texture, callback, userData});
+}
+
+void unregisterNodeDrawCallback(QSGNode *node, const void *userData)
+{
+    if (!node)
+        return;
+
+    QMutexLocker locker(&s_nodeDrawCallbacks->mutex);
+    auto it = s_nodeDrawCallbacks->callbacks.find(node);
+    if (it == s_nodeDrawCallbacks->callbacks.end()
+        || (userData && it->userData != userData)) {
+        return;
+    }
+
+    s_nodeDrawCallbacks->callbacks.erase(it);
+    s_nodeDrawCallbacks->count.fetchAndSubRelaxed(1);
+}
+
+bool hasNodeDrawCallbacks()
+{
+    return s_nodeDrawCallbacks->count.loadRelaxed() > 0;
+}
+
+TextureDrawCallbackEntry nodeDrawCallbackFor(const QSGNode *node)
+{
+    if (!node || !hasNodeDrawCallbacks())
+        return {};
+
+    QMutexLocker locker(&s_nodeDrawCallbacks->mutex);
+    return s_nodeDrawCallbacks->callbacks.value(node);
+}
 
 #define DECLARE_DEBUG_VAR(variable) \
     static bool debug_ ## variable() \
@@ -554,7 +618,7 @@ Updater::Updater(Renderer *r)
 
 void Updater::updateStates(QSGNode *n)
 {
-    m_current_clip = nullptr;
+    m_current_clip = renderer->m_inheritedClip;
 
     m_added = 0;
     m_transformChange = 0;
@@ -850,6 +914,27 @@ void Rect::map(const QMatrix4x4 &matrix)
     }
 }
 
+void Element::updateDrawCallback()
+{
+    drawCallbackNode = nullptr;
+    drawCallbackTexture = nullptr;
+    if (!WSGBatchRenderer::hasNodeDrawCallbacks())
+        return;
+
+    const auto entry = WSGBatchRenderer::nodeDrawCallbackFor(node);
+    if (!entry.callback)
+        return;
+
+    auto *imageNode = dynamic_cast<QSGImageNode *>(node);
+    if (!imageNode || imageNode->texture() != entry.texture)
+        return;
+
+    drawCallbackNode = node;
+    drawCallbackTexture = entry.texture;
+    if (batch)
+        batch->hasDrawCallbacks = true;
+}
+
 void Element::computeBounds()
 {
     Q_ASSERT(!boundsComputed);
@@ -960,6 +1045,7 @@ void Batch::invalidate()
     Element *e = first;
     first = nullptr;
     root = nullptr;
+    hasDrawCallbacks = false;
     while (e) {
         e->batch = nullptr;
         Element *n = e->nextInBatch;
@@ -2297,6 +2383,7 @@ void Renderer::nodeWasAdded(QSGNode *node, Node *shadowParent)
         snode->element()->damage = snode->damage;
 
     } else if (node->type() == QSGNode::ClipNodeType) {
+        ++m_clipNodeCount;
         snode->data = new ClipBatchRootInfo;
         m_rebuild |= FullRebuild;
 
@@ -2353,6 +2440,7 @@ void Renderer::nodeWasRemoved(Node *node)
         }
 
     } else if (node->type() == QSGNode::ClipNodeType) {
+        --m_clipNodeCount;
         removeBatchRootFromParent(node);
         delete node->clipInfo();
         m_rebuild |= FullRebuild;
@@ -2762,6 +2850,7 @@ void Renderer::nodeChanged(QSGNode *node, QSGNode::DirtyState state)
         QSGGeometryNode *gn = static_cast<QSGGeometryNode *>(node);
         Element *e = shadowNode->element();
         if (e) {
+            e->updateDrawCallback();
             const quint8 nodeMutabilityGroup = wsgNodeMutabilityGroup(gn);
             if (nodeMutabilityGroup != e->mutabilityGroup) {
                 m_rebuild |= Renderer::FullRebuild;
@@ -2783,6 +2872,7 @@ void Renderer::nodeChanged(QSGNode *node, QSGNode::DirtyState state)
     if (state & QSGNode::DirtyMaterial && node->type() == QSGNode::GeometryNodeType) {
         Element *e = shadowNode->element();
         if (e) {
+            e->updateDrawCallback();
             bool blended = hasMaterialWithBlending(static_cast<QSGGeometryNode *>(node));
             if (e->isMaterialBlended != blended) {
                 m_rebuild |= Renderer::FullRebuild;
@@ -2871,10 +2961,15 @@ void Renderer::buildRenderLists(QSGNode *node)
                     buildRenderLists(child);
             m_nextRenderOrder = info->lastOrder + 1;
         } else {
-            int currentOrder = m_nextRenderOrder;
+            const int currentOrder = m_nextRenderOrder;
+            const int first = m_opaqueRenderList.size() + m_alphaRenderList.size();
             QSGNODE_TRAVERSE(node)
                 buildRenderLists(child);
-            int padding = qMax((m_nextRenderOrder - currentOrder) >> 2, m_minimumOrderPadding);
+            // Reserve space for actual draws, not for padding already reserved
+            // by nested roots. Compounding that padding at every clip loses
+            // depth precision and eventually overflows the order counter.
+            const int count = m_opaqueRenderList.size() + m_alphaRenderList.size() - first;
+            const int padding = qMax(count / 4, m_minimumOrderPadding);
             info->firstOrder = currentOrder;
             info->availableOrders = padding;
             info->lastOrder = m_nextRenderOrder + padding;
@@ -3082,6 +3177,7 @@ void Renderer::prepareOpaqueBatches()
         batch->root = ei->root;
         batch->isOpaque = true;
         batch->needsUpload = true;
+        batch->hasDrawCallbacks = ei->drawCallbackNode != nullptr;
         batch->positionAttribute = qsg_positionAttribute(ei->node->geometry());
 
         m_opaqueBatches.add(batch);
@@ -3122,6 +3218,8 @@ void Renderer::prepareOpaqueBatches()
                 ej->batch = batch;
                 next->nextInBatch = ej;
                 next = ej;
+                if (ej->drawCallbackNode)
+                    batch->hasDrawCallbacks = true;
             }
         }
 
@@ -3191,6 +3289,7 @@ void Renderer::prepareAlphaBatches()
         batch->root = ei->root;
         batch->isOpaque = false;
         batch->needsUpload = true;
+        batch->hasDrawCallbacks = ei->drawCallbackNode != nullptr;
         m_alphaBatches.add(batch);
         ei->batch = batch;
 
@@ -3242,6 +3341,8 @@ void Renderer::prepareAlphaBatches()
                     ej->batch = batch;
                     next->nextInBatch = ej;
                     next = ej;
+                    if (ej->drawCallbackNode)
+                        batch->hasDrawCallbacks = true;
                 } else {
                     /* When we come across a compatible element which hits an overlap, we
                      * need to stop the batch right away. We cannot add more elements
@@ -3650,6 +3751,12 @@ void Renderer::uploadBatch(Batch *b)
 
     unmap(&b->vbo);
     unmap(&b->ibo, true);
+    if (!b->vbo.buf || (ibufferSize && !b->ibo.buf)) {
+        // Do not cache an incomplete upload. The retry may have no new
+        // geometry change to set needsUpload again.
+        passStatus().valid = false;
+        return;
+    }
 
     if (Q_UNLIKELY(debug_upload() || debug_pools()))
         qDebug() << "  --- vertex/index buffers unmapped, batch upload completed... vbo pool size" << m_vboPoolCost << "ibo pool size" << m_iboPoolCost;
@@ -3668,7 +3775,11 @@ void Renderer::applyClipStateToGraphicsState()
     m_gstate.stencilTest = (m_currentClipState.type & ClipState::StencilClip);
 }
 
-QRhiGraphicsPipeline *Renderer::buildStencilPipeline(const Batch *batch, bool firstStencilClipInBatch)
+// An 8-bit stencil attachment cannot encode more than 255 nested masks.
+// At 0xfe the intersection can be reduced to 1 with a single INVERT.
+static constexpr int CompactStencilRef = 0xfe;
+
+QRhiGraphicsPipeline *Renderer::buildStencilPipeline(const Batch *batch, StencilOp op)
 {
     QRhiGraphicsPipeline *ps = m_rhi->newGraphicsPipeline();
     ps->setFlags(QRhiGraphicsPipeline::UsesStencilRef);
@@ -3678,7 +3789,11 @@ QRhiGraphicsPipeline *Renderer::buildStencilPipeline(const Batch *batch, bool fi
     ps->setSampleCount(renderTarget().rt->sampleCount());
     ps->setStencilTest(true);
     QRhiGraphicsPipeline::StencilOpState stencilOp;
-    if (firstStencilClipInBatch) {
+    if (op == StencilOp::Compact) {
+        stencilOp.compareOp = QRhiGraphicsPipeline::Equal;
+        stencilOp.failOp = QRhiGraphicsPipeline::StencilZero;
+        stencilOp.passOp = QRhiGraphicsPipeline::Invert;
+    } else if (op != StencilOp::Intersect) {
         stencilOp.compareOp = QRhiGraphicsPipeline::Always;
         stencilOp.failOp = QRhiGraphicsPipeline::Keep;
         stencilOp.depthFailOp = QRhiGraphicsPipeline::Keep;
@@ -3692,13 +3807,21 @@ QRhiGraphicsPipeline *Renderer::buildStencilPipeline(const Batch *batch, bool fi
     ps->setStencilFront(stencilOp);
     ps->setStencilBack(stencilOp);
 
-    ps->setTopology(m_stencilClipCommon.topology);
+    if (op == StencilOp::Clear || op == StencilOp::Compact) {
+        QRhiVertexInputLayout layout;
+        layout.setBindings({QRhiVertexInputBinding(2 * sizeof(float))});
+        layout.setAttributes({QRhiVertexInputAttribute(0, 0, QRhiVertexInputAttribute::Float2, 0)});
+        ps->setVertexInputLayout(layout);
+        ps->setTopology(QRhiGraphicsPipeline::Triangles);
+    } else {
+        ps->setVertexInputLayout(m_stencilClipCommon.inputLayout);
+        ps->setTopology(m_stencilClipCommon.topology);
+    }
 
     ps->setMultiViewCount(renderTarget().multiViewCount);
 
     ps->setShaderStages({ QRhiShaderStage(QRhiShaderStage::Vertex, m_stencilClipCommon.vs),
                           QRhiShaderStage(QRhiShaderStage::Fragment, m_stencilClipCommon.fs) });
-    ps->setVertexInputLayout(m_stencilClipCommon.inputLayout);
     ps->setShaderResourceBindings(batch->stencilClipState.srb); // use something, it just needs to be layout-compatible
     ps->setRenderPassDescriptor(renderTarget().rpDesc);
 
@@ -3718,11 +3841,10 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
     // the prepare steps, m_currentClipState is used. It should not be used in
     // the render steps afterwards.
 
-    // The stenciling logic is slightly different from Qt 5's direct OpenGL version
-    // as we cannot just randomly clear the stencil buffer. We now put all clip
-    // shapes into the stencil buffer for all batches in the frame. This means
-    // that the number of total clips in a scene is reduced (since the stencil
-    // value cannot exceed 255) but we do not need any clears inbetween.
+    // QRhi cannot clear just the stencil attachment mid-pass. Normally
+    // consecutive masks use distinct references. After a foreign writer or
+    // before recycling a reference, prepend a stencil-only draw to the next
+    // mask. It runs even when that batch's color is culled.
 
     Q_ASSERT(m_rhi);
     batch->stencilClipState.updateStencilBuffer = false;
@@ -3817,6 +3939,24 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
     }
 
     if (clipType & ClipState::StencilClip) {
+        static constexpr float triangle[] = {-1, -1, 3, -1, -1, 3};
+        const bool clear = m_currentClipState.stencilRef + stencilClipNodes.size() > 255;
+        const bool deep = stencilClipNodes.size() > 255;
+        batch->stencilClipState.clearBeforeDraw = clear;
+        if (clear) {
+            m_currentClipState.stencilRef = 0;
+            totalVSize += sizeof(triangle);
+            totalUSize += aligned(StencilClipUbufSize, m_ubufAlignment);
+        }
+        if (m_rhi->backend() == QRhi::Vulkan) {
+            // Unlike material pipelines these are shared across all targets
+            // of the renderer. A format change also changes pass compatibility.
+            const auto format = renderTarget().rpDesc->serializedFormat();
+            if (m_stencilClipCommon.renderTargetDescription != format) {
+                m_stencilClipCommon.reset();
+                m_stencilClipCommon.renderTargetDescription = format;
+            }
+        }
         bool rebuildVBuf = false;
         if (!batch->stencilClipState.vbuf) {
             batch->stencilClipState.vbuf = m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::VertexBuffer, totalVSize);
@@ -3830,6 +3970,7 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
                 qWarning("Failed to build stencil clip vertex buffer");
                 delete batch->stencilClipState.vbuf;
                 batch->stencilClipState.vbuf = nullptr;
+                passStatus().valid = false;
                 return;
             }
         }
@@ -3848,6 +3989,7 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
                     qWarning("Failed to build stencil clip index buffer");
                     delete batch->stencilClipState.ibuf;
                     batch->stencilClipState.ibuf = nullptr;
+                    passStatus().valid = false;
                     return;
                 }
             }
@@ -3864,8 +4006,10 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
         if (rebuildUBuf) {
             if (!batch->stencilClipState.ubuf->create()) {
                 qWarning("Failed to build stencil clip uniform buffer");
-                delete batch->stencilClipState.ubuf;
-                batch->stencilClipState.ubuf = nullptr;
+                // A resized buffer may already have an SRB pointing at it.
+                // Rebuild both on retry, even if the address is recycled.
+                batch->stencilClipState.reset();
+                passStatus().valid = false;
                 return;
             }
         }
@@ -3879,6 +4023,7 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
                 qWarning("Failed to build stencil clip srb");
                 delete batch->stencilClipState.srb;
                 batch->stencilClipState.srb = nullptr;
+                passStatus().valid = false;
                 return;
             }
         }
@@ -3886,6 +4031,13 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
         quint32 vOffset = 0;
         quint32 iOffset = 0;
         quint32 uOffset = 0;
+        if (clear) {
+            m_resourceUpdates->updateDynamicBuffer(batch->stencilClipState.vbuf, 0, sizeof(triangle), triangle);
+            m_resourceUpdates->updateDynamicBuffer(batch->stencilClipState.ubuf, 0, StencilClipUbufSize,
+                                                   QMatrix4x4().constData());
+            vOffset = sizeof(triangle);
+            uOffset = StencilClipUbufSize;
+        }
         for (const QSGClipNode *clip : stencilClipNodes) {
             const QSGGeometry *g = clip->geometry();
             const QSGGeometry::Attribute *a = g->attributes();
@@ -3933,6 +4085,9 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
             // then N+1, N+1, N+2, N+3, ... for the next batch,
             // and so on.
             // Note the different stencilOp for the first and the subsequent clips.
+            drawCall.compactBeforeDraw = deep && m_currentClipState.stencilRef == CompactStencilRef;
+            if (drawCall.compactBeforeDraw)
+                m_currentClipState.stencilRef = 1;
             drawCall.stencilRef = firstStencilClipInBatch ? m_currentClipState.stencilRef + 1 : m_currentClipState.stencilRef;
             m_currentClipState.stencilRef += 1;
 
@@ -3948,12 +4103,24 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
         if (!m_stencilClipCommon.fs.isValid())
             m_stencilClipCommon.fs = QSGMaterialShaderPrivate::loadShader(QLatin1String(":/qt-project.org/scenegraph/shaders_ng/stencilclip.frag.qsb"));
 
+        if (clear && !m_stencilClipCommon.clearPs)
+            m_stencilClipCommon.clearPs = buildStencilPipeline(batch, StencilOp::Clear);
+
+        if (deep && !m_stencilClipCommon.compactPs)
+            m_stencilClipCommon.compactPs = buildStencilPipeline(batch, StencilOp::Compact);
+
         if (!m_stencilClipCommon.replacePs)
-            m_stencilClipCommon.replacePs = buildStencilPipeline(batch, true);
+            m_stencilClipCommon.replacePs = buildStencilPipeline(batch, StencilOp::Replace);
 
         if (!m_stencilClipCommon.incrPs)
-            m_stencilClipCommon.incrPs = buildStencilPipeline(batch, false);
+            m_stencilClipCommon.incrPs = buildStencilPipeline(batch, StencilOp::Intersect);
 
+        if ((clear && !m_stencilClipCommon.clearPs) || (deep && !m_stencilClipCommon.compactPs)
+            || !m_stencilClipCommon.replacePs
+            || !m_stencilClipCommon.incrPs) {
+            passStatus().valid = false;
+            return;
+        }
         batch->stencilClipState.updateStencilBuffer = true;
     }
 
@@ -3964,6 +4131,20 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
 
     applyClipStateToGraphicsState();
     batch->clipState = m_currentClipState;
+}
+
+void Renderer::resetStencilMask(const Batch *batch, StencilOp op)
+{
+    const bool compact = op == StencilOp::Compact;
+    auto *cb = renderTarget().cb;
+    cb->setGraphicsPipeline(compact ? m_stencilClipCommon.compactPs : m_stencilClipCommon.clearPs);
+    cb->setViewport(m_pstate.viewport);
+    const QRhiCommandBuffer::DynamicOffset offset(0, 0);
+    cb->setShaderResources(batch->stencilClipState.srb, 1, &offset);
+    cb->setStencilRef(compact ? CompactStencilRef : 0);
+    const QRhiCommandBuffer::VertexInput vertices(batch->stencilClipState.vbuf, 0);
+    cb->setVertexInput(0, 1, &vertices);
+    cb->draw(3);
 }
 
 void Renderer::enqueueStencilDraw(const Batch *batch)
@@ -3977,6 +4158,9 @@ void Renderer::enqueueStencilDraw(const Batch *batch)
 
     QRhiCommandBuffer *cb = renderTarget().cb;
     const int count = batch->stencilClipState.drawCalls.size();
+    const bool clear = batch->stencilClipState.clearBeforeDraw;
+    if (clear)
+        resetStencilMask(batch, StencilOp::Clear);
     for (int i = 0; i < count; ++i) {
         const StencilClipState::StencilDrawCall &drawCall(batch->stencilClipState.drawCalls.at(i));
         QRhiShaderResourceBindings *srb = batch->stencilClipState.srb;
@@ -3984,7 +4168,10 @@ void Renderer::enqueueStencilDraw(const Batch *batch)
         if (i == 0) {
             cb->setGraphicsPipeline(m_stencilClipCommon.replacePs);
             cb->setViewport(m_pstate.viewport);
-        } else if (i == 1) {
+        } else if (i == 1 || drawCall.compactBeforeDraw) {
+            if (drawCall.compactBeforeDraw) {
+                resetStencilMask(batch, StencilOp::Compact);
+            }
             cb->setGraphicsPipeline(m_stencilClipCommon.incrPs);
             cb->setViewport(m_pstate.viewport);
         }
@@ -4227,6 +4414,8 @@ QRhiTexture *Renderer::dummyTexture()
                 img.fill(0);
                 m_resourceUpdates->uploadTexture(m_dummyTexture, img);
             }
+        } else {
+            delete std::exchange(m_dummyTexture, nullptr);
         }
     }
     return m_dummyTexture;
@@ -4336,7 +4525,16 @@ void Renderer::updateMaterialDynamicData(ShaderManager::Shader *sms,
 
         if (nextTex.contains(nullptr)) {
             qWarning("No QSGTexture provided from updateSampledImage(). This is wrong.");
-            continue;
+            passStatus().valid = false;
+            return;
+        }
+
+        if (m_preparingContext) {
+            for (auto *texture : std::as_const(nextTex)) {
+                auto *provider = WSGTextureProvider::providerForTexture(texture);
+                if (provider && !m_preparingContext->sampledProviders.contains(provider))
+                    m_preparingContext->sampledProviders.append(provider);
+            }
         }
 
         bool hasDirtySamplerOptions = false;
@@ -4371,7 +4569,10 @@ void Renderer::updateMaterialDynamicData(ShaderManager::Shader *sms,
                     if (!sampler->create()) {
                         qWarning("Failed to build sampler");
                         delete sampler;
-                        continue;
+                        // Force a new lookup for the same texture on retry.
+                        pd->textureBindingTable[binding].clear();
+                        passStatus().valid = false;
+                        return;
                     }
                     m_samplers[samplerDesc] = sampler;
                 }
@@ -4394,6 +4595,10 @@ void Renderer::updateMaterialDynamicData(ShaderManager::Shader *sms,
                 // valid and we still need to provide something to the shader.
                 if (!texture)
                     texture = dummyTexture();
+                if (!texture) {
+                    passStatus().valid = false;
+                    return;
+                }
 
                 QRhiSampler *sampler = pd->samplerBindingTable[binding].at(i);
 
@@ -4480,8 +4685,11 @@ void Renderer::updateMaterialDynamicData(ShaderManager::Shader *sms,
         break;
     case SrbAction::Rebake:
         e->srb->setBindings(bindings.cbegin(), bindings.cend());
-        if (!e->srb->create())
+        if (!e->srb->create()) {
             qWarning("Failed to build srb");
+            delete std::exchange(e->srb, nullptr);
+            passStatus().valid = false;
+        }
         break;
     default:
         Q_ASSERT_X(false, "updateMaterialDynamicData", "No srb action set, this cannot happen");
@@ -4622,7 +4830,7 @@ bool Renderer::prepareRenderMergedBatch(Batch *batch, PreparedRenderBatch *rende
     updateMaterialStaticData(sms, renderState, material, batch, &pendingGStatePop);
 
     char *directUpdatePtr = nullptr;
-    if (batch->ubuf->nativeBuffer().slotCount == 0)
+    if (batch->ubuf && batch->ubuf->nativeBuffer().slotCount == 0)
         directUpdatePtr = batch->ubuf->beginFullDynamicBufferUpdateForCurrentFrame();
 
     updateMaterialDynamicData(sms, renderState, material, batch, e, 0, ubufSize, directUpdatePtr);
@@ -4633,7 +4841,7 @@ bool Renderer::prepareRenderMergedBatch(Batch *batch, PreparedRenderBatch *rende
     m_gstate.drawMode = QSGGeometry::DrawingMode(g->drawingMode());
     m_gstate.lineWidth = g->lineWidth();
 
-    const bool hasPipeline = ensurePipelineState(e, sms);
+    const bool hasPipeline = passStatus().valid && ensurePipelineState(e, sms);
 
     if (pendingGStatePop)
         m_gstate = m_gstateStack.pop();
@@ -4683,6 +4891,19 @@ void Renderer::checkLineWidth(QSGGeometry *g)
     }
 }
 
+void Renderer::runNodeDrawCallbacks(const Batch *batch)
+{
+    for (Element *e = batch->first; e; e = e->nextInBatch) {
+        if (!e->drawCallbackNode)
+            continue;
+
+        const auto callback =
+            WSGBatchRenderer::nodeDrawCallbackFor(e->drawCallbackNode);
+        if (callback.callback && callback.texture == e->drawCallbackTexture)
+            callback.callback(callback.userData);
+    }
+}
+
 void Renderer::renderMergedBatch(PreparedRenderBatch *renderBatch, bool depthPostPass)
 {
     const Batch *batch = renderBatch->batch;
@@ -4715,6 +4936,9 @@ void Renderer::renderMergedBatch(PreparedRenderBatch *renderBatch, bool depthPos
             cb->drawIndexed(draw.indexCount);
         });
     }
+
+    if (!depthPostPass && batch->hasDrawCallbacks)
+        runNodeDrawCallbacks(batch);
 }
 
 bool Renderer::prepareRenderUnmergedBatch(Batch *batch, PreparedRenderBatch *renderBatch)
@@ -4823,7 +5047,7 @@ bool Renderer::prepareRenderUnmergedBatch(Batch *batch, PreparedRenderBatch *ren
     e = batch->first;
 
     char *directUpdatePtr = nullptr;
-    if (batch->ubuf->nativeBuffer().slotCount == 0)
+    if (batch->ubuf && batch->ubuf->nativeBuffer().slotCount == 0)
         directUpdatePtr = batch->ubuf->beginFullDynamicBufferUpdateForCurrentFrame();
 
     while (e) {
@@ -4861,7 +5085,9 @@ bool Renderer::prepareRenderUnmergedBatch(Batch *batch, PreparedRenderBatch *ren
         // since everything else is the same for all elements in the batch.
         // (except if the material modified blend state)
         if (!ps || m_gstate.drawMode != prevDrawMode || m_gstate.lineWidth != prevLineWidth || pendingGStatePop) {
-            if (!ensurePipelineState(e, sms)) {
+            if (!passStatus().valid || !ensurePipelineState(e, sms)) {
+                if (directUpdatePtr)
+                    batch->ubuf->endFullDynamicBufferUpdateForCurrentFrame();
                 if (pendingGStatePop)
                     m_gstate = m_gstateStack.pop();
                 return false;
@@ -4949,6 +5175,9 @@ void Renderer::renderUnmergedBatch(PreparedRenderBatch *renderBatch, bool depthP
 
         e = e->nextInBatch;
     }
+
+    if (!depthPostPass && batch->hasDrawCallbacks)
+        runNodeDrawCallbacks(batch);
 }
 
 void Renderer::setViewportAndScissors(QRhiCommandBuffer *cb, const Batch *batch)
@@ -5178,6 +5407,45 @@ void Renderer::finishDamagePassLogs(bool recorded)
         WSGDamageLog::endNestedPass();
 }
 
+bool Renderer::hasBackdropNodes() const
+{
+    return std::any_of(m_renderNodeElements.cbegin(), m_renderNodeElements.cend(),
+                       [](const RenderNodeElement *element) {
+        return dynamic_cast<const WRenderBufferNode *>(element->renderNode) != nullptr;
+    });
+}
+
+bool Renderer::needsDepthStencil() const
+{
+    if (useDepthBuffer() || m_clipNodeCount > 0 || m_inheritedClip)
+        return true;
+    return std::any_of(m_renderNodeElements.cbegin(), m_renderNodeElements.cend(),
+                       [](const RenderNodeElement *element) {
+        const auto *blitter = dynamic_cast<const WRenderBufferNode *>(element->renderNode);
+        return blitter && blitter->contentHasClip();
+    });
+}
+
+PassStatus &Renderer::passStatus()
+{
+    return m_inlineOwner ? *m_inlineOwner : m_untracked;
+}
+
+bool Renderer::prepareTextureSampling(const RenderPassContext &ctx)
+{
+    auto *window = activeVulkanRenderWindow();
+    if (!window || m_rhi->backend() != QRhi::Vulkan)
+        return true;
+    QRhiTexture *texture = nullptr;
+    if (auto *target = renderTarget().rt;
+        target->resourceType() == QRhiResource::TextureRenderTarget) {
+        const auto desc = static_cast<QRhiTextureRenderTarget *>(target)->description();
+        if (desc.colorAttachmentCount())
+            texture = desc.colorAttachmentAt(0)->texture();
+    }
+    return window->prepareTextureSampling(ctx.sampledProviders, texture, ctx.unknownSamples);
+}
+
 void Renderer::render()
 {
     m_renderSucceeded = false;
@@ -5189,20 +5457,30 @@ void Renderer::render()
         return;
     }
 
+    m_untracked = {};
+    auto *window = activeVulkanRenderWindow();
+    const auto checkpoint = window ? window->textureSamplingCheckpoint() : 0;
     prepareRenderPass(&m_mainRenderPassContext);
-    m_renderSucceeded = m_mainRenderPassContext.valid;
-    if (!m_mainRenderPassContext.valid
-        || (m_damageTree && m_damageTree->scissorEnabled
-            && m_damageTree->nativeScissors.isEmpty())) {
+    const bool contextValid = m_mainRenderPassContext.valid && passStatus().valid;
+    // An empty damage scissor list means there is nothing to draw this cycle,
+    // not that rendering failed. Upstream explicit renders force a draw even
+    // on an idle scene, so treating this as failure would discard the output
+    // and mark the whole viewport dirty for the next frame.
+    const bool noDamage = m_damageTree && m_damageTree->scissorEnabled
+        && m_damageTree->nativeScissors.isEmpty();
+    const bool prepared = contextValid && !noDamage
+        && prepareTextureSampling(m_mainRenderPassContext);
+    if (prepared) {
+        beginRenderPass(&m_mainRenderPassContext);
+        recordRenderPass(&m_mainRenderPassContext);
+        endRenderPass(&m_mainRenderPassContext);
+    } else {
         m_mainRenderPassContext.valid = false;
-        finishDamagePassLogs(false);
-        return;
     }
-
-    beginRenderPass(&m_mainRenderPassContext);
-    recordRenderPass(&m_mainRenderPassContext);
-    endRenderPass(&m_mainRenderPassContext);
-    finishDamagePassLogs(true);
+    const bool released = !window || window->finishTextureSampling(checkpoint);
+    m_renderSucceeded = (prepared || (contextValid && noDamage))
+        && released && passStatus().valid;
+    finishDamagePassLogs(prepared && m_renderSucceeded);
 }
 
 // An alternative to render() is to call prepareInline() and renderInline() at
@@ -5213,11 +5491,26 @@ void Renderer::render()
 
 void Renderer::prepareInline()
 {
+    m_untracked = {};
+    if (m_inlineOwner && !static_cast<QRhiTextureRenderTarget *>(renderTarget().rt)
+                              ->description().depthStencilBuffer() && needsDepthStencil()) {
+        // An inline preprocess can introduce a clip after canvas acquisition.
+        m_inlineOwner->valid = false;
+        return;
+    }
     prepareRenderPass(&m_mainRenderPassContext);
+    if (!m_mainRenderPassContext.valid || !prepareTextureSampling(m_mainRenderPassContext))
+        passStatus().valid = false;
 }
 
 void Renderer::renderInline()
 {
+    if (!passStatus().valid) {
+        // Qt still pairs prepareSceneInline and renderSceneInline to restore
+        // its renderer state. Do not record an incomplete list of batches.
+        m_mainRenderPassContext.valid = false;
+        return;
+    }
     recordRenderPass(&m_mainRenderPassContext);
 }
 
@@ -5227,6 +5520,10 @@ void Renderer::prepareRenderPass(RenderPassContext *ctx)
         qWarning("prepareRenderPass() called with an already prepared render pass context");
 
     ctx->valid = true;
+    ctx->sampledProviders.clear();
+    ctx->unknownSamples = false;
+    const QScopedValueRollback preparing(m_preparingContext,
+                                        m_rhi->backend() == QRhi::Vulkan ? ctx : nullptr);
     if (tracksDamage()) {
         if (isCompositorOutputPass()) {
             m_damageTree->nestedSkipBlitters.clear();
@@ -5480,6 +5777,8 @@ void Renderer::prepareRenderPass(RenderPassContext *ctx)
     ctx->opaqueRenderBatches.clear();
     if (Q_LIKELY(renderOpaque)) {
         for (int i = 0, ie = m_opaqueBatches.size(); i != ie; ++i) {
+            if (!passStatus().valid)
+                break;
             Batch *b = m_opaqueBatches.at(i);
             PreparedRenderBatch renderBatch;
             bool ok;
@@ -5510,6 +5809,8 @@ void Renderer::prepareRenderPass(RenderPassContext *ctx)
     ctx->alphaRenderBatches.clear();
     if (Q_LIKELY(renderAlpha)) {
         for (int i = 0, ie = m_alphaBatches.size(); i != ie; ++i) {
+            if (!passStatus().valid)
+                break;
             Batch *b = m_alphaBatches.at(i);
             PreparedRenderBatch renderBatch;
             bool ok;
@@ -5693,6 +5994,18 @@ void Renderer::renderDamageClear(QRhiCommandBuffer *cb)
     m_pstate.scissorSet = true;
 }
 
+void Renderer::recordBatch(PreparedRenderBatch *prepared)
+{
+    if (!passStatus().valid)
+        return;
+    if (prepared->batch->merged)
+        renderMergedBatch(prepared);
+    else if (prepared->batch->isRenderNode)
+        renderRhiRenderNode(prepared->batch);
+    else
+        renderUnmergedBatch(prepared);
+}
+
 void Renderer::recordRenderPass(RenderPassContext *ctx)
 {
     // prepareRenderPass and recordRenderPass must always be called together.
@@ -5722,11 +6035,7 @@ void Renderer::recordRenderPass(RenderPassContext *ctx)
     for (int i = 0, ie = ctx->opaqueRenderBatches.size(); i != ie; ++i) {
         if (i == 0)
             cb->debugMarkMsg(QByteArrayLiteral("Qt Quick opaque batches"));
-        PreparedRenderBatch *renderBatch = &ctx->opaqueRenderBatches[i];
-        if (renderBatch->batch->merged)
-            renderMergedBatch(renderBatch);
-        else
-            renderUnmergedBatch(renderBatch);
+        recordBatch(&ctx->opaqueRenderBatches[i]);
     }
 
     for (int i = 0, ie = ctx->alphaRenderBatches.size(); i != ie; ++i) {
@@ -5736,13 +6045,7 @@ void Renderer::recordRenderPass(RenderPassContext *ctx)
             else
                 cb->debugMarkMsg(QByteArrayLiteral("Qt Quick alpha batches"));
         }
-        PreparedRenderBatch *renderBatch = &ctx->alphaRenderBatches[i];
-        if (renderBatch->batch->merged)
-            renderMergedBatch(renderBatch);
-        else if (renderBatch->batch->isRenderNode)
-            renderRhiRenderNode(renderBatch->batch);
-        else
-            renderUnmergedBatch(renderBatch);
+        recordBatch(&ctx->alphaRenderBatches[i]);
     }
 
     if (m_renderMode == QSGRendererInterface::RenderMode3D) {
@@ -5834,19 +6137,23 @@ bool Renderer::prepareRhiRenderNode(Batch *batch, PreparedRenderBatch *renderBat
     // refreshed is already decided by the damage graph (its backdrop node's
     // damage, old and new bounds included); the renderer does not query it a
     // second time.
-    if (auto *blit = dynamic_cast<WRenderBufferNode*>(e->renderNode); blit && tracksDamage()) {
-        if (!isCompositorOutputPass()) {
-            if (Q_UNLIKELY(WSGDamageLog::debugEnabled()))
+    if (auto *blit = dynamic_cast<WRenderBufferNode*>(e->renderNode)) {
+        if (!isCompositorOutputPass() || (m_rhi->backend() == QRhi::Vulkan
+                                         && !WRenderHelper::lookupBuffer(renderTarget().rt))) {
+            if (m_damageTree && Q_UNLIKELY(WSGDamageLog::debugEnabled()))
                 m_damageTree->nestedSkipBlitters.append(blit->debugLabel());
             return false;
         }
     }
+    if (m_preparingContext && !dynamic_cast<WRenderBufferNode *>(e->renderNode))
+        m_preparingContext->unknownSamples = true;
 
     setActiveRhiShader(nullptr, nullptr);
 
     QSGRenderNodePrivate *rd = QSGRenderNodePrivate::get(e->renderNode);
     rd->m_clip_list = nullptr;
     if (m_renderMode != QSGRendererInterface::RenderMode3D) {
+        rd->m_clip_list = m_inheritedClip;
         QSGNode *clip = e->renderNode->parent();
         while (clip != rootNode()) {
             if (clip->type() == QSGNode::ClipNodeType) {
@@ -5899,6 +6206,14 @@ bool Renderer::prepareRhiRenderNode(Batch *batch, PreparedRenderBatch *renderBat
     }
 
     e->renderNode->prepare();
+
+    if (e->renderNode->changedStates().testFlag(QSGRenderNode::StencilState)) {
+        // An inline renderer can both erase our mask and leave its own
+        // references, even if this render node had no parent clip. Treat
+        // the whole reference space as occupied until the next stencil draw.
+        m_currentClipState.reset();
+        m_currentClipState.stencilRef = 255;
+    }
 
     renderBatch->batch = batch;
     renderBatch->sms = nullptr;

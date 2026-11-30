@@ -15,6 +15,7 @@
 
 QT_BEGIN_NAMESPACE
 class QRhiTexture;
+class QRhiRenderTarget;
 class QSGRenderContext;
 class QSGRenderer;
 QT_END_NAMESPACE
@@ -76,17 +77,20 @@ public:
     const WDamageRegion &lastRenderRegion() const;
 
     QRhiTexture *currentRenderTarget() const;
+    QRhiRenderTarget *currentVulkanBackdropResumeTarget() const;
     bool isColorPreserved() const;
 
     bool beginRender(wlr_buffer *target, WGlobal::ColorLoadPolicy mode);
     bool render(const WDamageRegion &bufferAgeDamage = WDamageRegion(true));
     virtual void endRender();
+    void discardRender();
 
     bool settleDamage();
     bool damageIsSettled() const;
     bool isDirty() const;
     WDamageRegion damage() const;
     void markFullDamage();
+    void invalidateRenderBuffers();
 
     bool isTextureProvider() const override;
     QSGTextureProvider *textureProvider() const override;

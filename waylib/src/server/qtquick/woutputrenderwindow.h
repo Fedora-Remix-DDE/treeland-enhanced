@@ -19,6 +19,10 @@ class WOutputLayer;
 class WBufferRenderer;
 class WOutputHelper;
 class WOutputRenderWindowPrivate;
+class WPresentation;
+class WSurface;
+class WSGTextureProvider;
+
 class WAYLIB_SERVER_EXPORT WOutputRenderWindow : public QQuickWindow, public QQmlParserStatus
 {
     Q_OBJECT
@@ -75,6 +79,20 @@ public:
     qreal height() const;
     WBufferRenderer *currentRenderer() const;
     bool inRendering() const;
+    bool frameRenderingFailed() const;
+    void requireCaptureCompletion();
+    void retrySurfaceImport(QQuickItem *item);
+    void setPresentation(WPresentation *presentation);
+    bool needsSurfaceDrawCallback(WSurface *surface) const;
+    void markSurfaceTexturedForPresentation(WSurface *surface);
+    bool tryMoveHardwareCursor(WOutput *output, QQuickItem *cursorItem);
+    void invalidateOutputContents();
+
+    // Used by the batch renderer, including nested QSG layers.
+    qsizetype textureSamplingCheckpoint() const;
+    bool prepareTextureSampling(const QList<WSGTextureProvider *> &providers,
+                                QRhiTexture *target, bool unknownSamples);
+    bool finishTextureSampling(qsizetype checkpoint);
 
     void setRenderEnabled(bool enabled);
 
@@ -125,6 +143,9 @@ private:
     QList<WOutputLayer*> hardwareLayers(const WOutputViewport *output) const;
 
     W_PRIVATE_SLOT(void requestInspectScene())
+    W_PRIVATE_SLOT(void requestRenderJobs())
 };
+
+WOutputRenderWindow *activeVulkanRenderWindow();
 
 WAYLIB_SERVER_END_NAMESPACE

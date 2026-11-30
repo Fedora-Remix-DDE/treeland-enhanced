@@ -5,6 +5,7 @@
 #include "wbufferrenderer_p.h"
 #include "woutputrenderwindow.h"
 #include "woutput.h"
+#include "wrenderhelper.h"
 #include "wqmlhelper_p.h"
 #include "wtools.h"
 #include "wayliblogging.h"
@@ -268,10 +269,7 @@ bool WExtImageCaptureSourceV1Impl::configureFormats()
         return true;
     }
 
-    if (!renderer->impl->get_render_formats)
-        return false;
-
-    const auto *formats = renderer->impl->get_render_formats(renderer);
+    const auto *formats = WRenderHelper::renderFormats(renderer);
     if (!formats)
         return false;
 
@@ -345,12 +343,16 @@ void WExtImageCaptureSourceV1Impl::handleRenderEnd()
     clock_gettime(CLOCK_MONOTONIC, &now);
     std::list<PendingFrame> frames;
     frames.swap(m_pendingFrames);
+    const bool failed = !m_renderWindow || m_renderWindow->frameRenderingFailed();
     for (auto &pending : frames) {
         if (!pending.frame)
             continue;
 
         pending.destroyListener.disconnect();
-        wlr_ext_image_copy_capture_frame_v1_ready(pending.frame, WL_OUTPUT_TRANSFORM_NORMAL, &now);
+        if (failed || !pending.recorded)
+            wlr_ext_image_copy_capture_frame_v1_fail(pending.frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
+        else
+            wlr_ext_image_copy_capture_frame_v1_ready(pending.frame, WL_OUTPUT_TRANSFORM_NORMAL, &now);
     }
 }
 
@@ -460,6 +462,7 @@ void WExtImageCaptureSourceV1Impl::renderShm(wlr_ext_image_copy_capture_frame_v1
     auto &pending = m_pendingFrames.emplace_back();
     pending.frame = frame;
     pending.buffer = std::move(m_lockedCaptureBuffer);
+    pending.recorded = true;
     pending.destroyListener.init(&frame->events.destroy, &pending, &PendingFrame::invalidate);
 }
 
@@ -509,7 +512,9 @@ void WExtImageCaptureSourceV1Impl::finishRender(wlr_ext_image_copy_capture_frame
     auto &pending = m_pendingFrames.emplace_back();
     pending.frame = dst_frame;
     pending.buffer = std::move(m_lockedCaptureBuffer);
+    pending.recorded = true;
     pending.destroyListener.init(&dst_frame->events.destroy, &pending, &PendingFrame::invalidate);
+    m_renderWindow->requireCaptureCompletion();
 }
 
 wlr_ext_image_capture_source_v1_cursor *WExtImageCaptureSourceV1Impl::get_pointer_cursor(
