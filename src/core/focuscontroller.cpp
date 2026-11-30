@@ -29,6 +29,28 @@
 
 #include <QDateTime>
 
+namespace {
+
+// An XWayland window that explicitly asked for _NET_WM_STATE_BELOW must keep
+// its scene position at the bottom when it is (re)activated.  Transients are
+// excluded: they belong above their owner regardless of the hint.
+bool keepActivationAtBottom(SurfaceWrapper *surface)
+{
+#ifndef DISABLE_XWAYLAND
+    if (surface && surface->type() == SurfaceWrapper::Type::XWayland) {
+        auto *xwaylandSurface =
+            qobject_cast<WXWaylandSurface *>(surface->shellSurface());
+        return xwaylandSurface && !surface->parentSurface()
+            && !xwaylandSurface->isAbove() && xwaylandSurface->isBelow();
+    }
+#else
+    Q_UNUSED(surface);
+#endif
+    return false;
+}
+
+} // namespace
+
 FocusController::FocusController(WaylandServer *server)
     : QObject(server)
     , m_server(server)
@@ -188,6 +210,18 @@ void FocusController::setActivatedSurface(SurfaceWrapper *newActivateSurface, WS
     }
 
     if (seatContainer->activatedSurface() == newActivateSurface) {
+        // Activation can be unchanged while the painted order is not: a
+        // pointer click must still bring the clicked window to its layer's
+        // top.  This is also the recovery path when an earlier activation was
+        // performed with raise=false (for example a focus-capability fallback)
+        // or could not restack because the window had a popup child in another
+        // container.
+        if (raise && newActivateSurface) {
+            if (keepActivationAtBottom(newActivateSurface))
+                newActivateSurface->stackToFirst();
+            else
+                newActivateSurface->stackToLast();
+        }
         return;
     }
 
@@ -202,15 +236,10 @@ void FocusController::setActivatedSurface(SurfaceWrapper *newActivateSurface, WS
     if (newActivateSurface) {
         Q_ASSERT(newActivateSurface->showOnWorkspace(m_server->workspace()->current()->id()));
         if (raise) {
-            newActivateSurface->stackToLast();
-#ifndef DISABLE_XWAYLAND
-            if (newActivateSurface->type() == SurfaceWrapper::Type::XWayland) {
-                auto xwaylandSurface =
-                    qobject_cast<WXWaylandSurface *>(newActivateSurface->shellSurface());
-                Q_ASSERT(!xwaylandSurface->isBypassManager());
-                xwaylandSurface->restack(nullptr, WXWaylandSurface::XCB_STACK_MODE_ABOVE);
-            }
-#endif
+            if (keepActivationAtBottom(newActivateSurface))
+                newActivateSurface->stackToFirst();
+            else
+                newActivateSurface->stackToLast();
         }
     }
 
