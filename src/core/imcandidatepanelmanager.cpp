@@ -38,7 +38,8 @@ IMCandidatePanelManager::IMCandidatePanelManager(
             &ShellHandler::surfaceWrapperAboutToRemove,
             this,
             [this](SurfaceWrapper *wrapper) {
-                m_imCandidatePanels.removeAll(wrapper);
+                if (m_imCandidatePanels.removeAll(wrapper) && m_imCandidatePanels.isEmpty())
+                    updateTextInputFocus();
             });
 }
 
@@ -71,7 +72,7 @@ void IMCandidatePanelManager::setupXWayland(WAYLIB_SERVER_NAMESPACE::WXWayland *
 
 bool IMCandidatePanelManager::isIMCandidatePanel(SurfaceWrapper *wrapper) const
 {
-    return wrapper->isIMCandidatePanel();
+    return wrapper && wrapper->isIMCandidatePanel();
 }
 
 #ifndef DISABLE_XWAYLAND
@@ -135,7 +136,9 @@ void IMCandidatePanelManager::applyIMCandidatePanel(SurfaceWrapper *wrapper)
     popupContainer->addSurface(wrapper);
     wrapper->setHasInitializeContainer(true);
     wrapper->setPositionAutomatic(false);
+#ifndef DISABLE_XWAYLAND
     wrapper->setXwaylandPositionFromSurface(false);
+#endif
 
     if (wrapper->surfaceItem())
         wrapper->surfaceItem()->setFocusPolicy(Qt::NoFocus);
@@ -152,12 +155,16 @@ void IMCandidatePanelManager::applyIMCandidatePanel(SurfaceWrapper *wrapper)
 
     m_imCandidatePanels.append(wrapper);
 
+    // The panel list is pruned on surfaceWrapperAboutToRemove(), but a wrapper
+    // can also die without that signal (session teardown, protocol manager
+    // destruction). A QPointer member keeps the list from ever holding a
+    // dangling entry, which would be dereferenced by the next arrange pass.
     connect(wrapper,
             &SurfaceWrapper::normalGeometryChanged,
             this,
             &IMCandidatePanelManager::repositionCandidatePanels);
 
-    repositionCandidatePanels();
+    updateTextInputFocus();
 }
 
 void IMCandidatePanelManager::setInputMethodHelper(WAYLIB_SERVER_NAMESPACE::WInputMethodHelper *helper)
@@ -169,29 +176,54 @@ void IMCandidatePanelManager::setInputMethodHelper(WAYLIB_SERVER_NAMESPACE::WInp
         disconnect(m_inputMethodHelper,
                    &WAYLIB_SERVER_NAMESPACE::WInputMethodHelper::textInputCursorRectChanged,
                    this,
-                   &IMCandidatePanelManager::repositionCandidatePanels);
+                   &IMCandidatePanelManager::updateTextInputFocus);
     }
     m_inputMethodHelper = helper;
     if (m_inputMethodHelper) {
         connect(m_inputMethodHelper,
                 &WAYLIB_SERVER_NAMESPACE::WInputMethodHelper::textInputCursorRectChanged,
                 this,
-                &IMCandidatePanelManager::repositionCandidatePanels);
-        repositionCandidatePanels();
+                &IMCandidatePanelManager::updateTextInputFocus);
     }
+    updateTextInputFocus();
+}
+
+void IMCandidatePanelManager::updateTextInputFocus()
+{
+    auto *focusSurface = m_inputMethodHelper && !m_imCandidatePanels.isEmpty()
+        ? m_inputMethodHelper->textInputFocusSurface() : nullptr;
+    auto *focusWrapper = focusSurface
+        ? m_shellHandler->rootSurfaceContainer()->getSurface(focusSurface) : nullptr;
+    if (focusWrapper != m_focusWrapper) {
+        if (m_focusWrapper)
+            disconnect(m_focusWrapper, &SurfaceWrapper::geometryChanged,
+                       this, &IMCandidatePanelManager::repositionCandidatePanels);
+        m_focusWrapper = focusWrapper;
+        if (focusWrapper)
+            connect(focusWrapper, &SurfaceWrapper::geometryChanged,
+                    this, &IMCandidatePanelManager::repositionCandidatePanels);
+    }
+
+    repositionCandidatePanels();
 }
 
 void IMCandidatePanelManager::arrangeIMCandidatePanels(Output *output, const QPointF &basePos)
 {
-    for (auto *wrapper : m_imCandidatePanels) {
-        if (wrapper->ownsOutput() != output)
-            wrapper->setOwnsOutput(output);
+    // Moving a panel can synchronously emit normalGeometryChanged().
+    m_imCandidatePanels.removeAll(nullptr);
+    const auto panels = m_imCandidatePanels;
+    for (const auto &wrapper : panels) {
+        if (!wrapper)
+            continue;
 
         auto normalGeo = wrapper->normalGeometry();
         // Wait for geometry to be valid before arranging
         if (normalGeo.isEmpty())
             continue;
 
+        wrapper->setOwnsOutput(output);
+        if (!wrapper || wrapper->ownsOutput() != output)
+            continue;
         auto pos = basePos;
         output->adjustToOutputBounds(pos, normalGeo, output->geometry());
         wrapper->moveNormalGeometryInOutput(pos);
@@ -200,22 +232,23 @@ void IMCandidatePanelManager::arrangeIMCandidatePanels(Output *output, const QPo
 
 void IMCandidatePanelManager::repositionCandidatePanels()
 {
-    if (m_imCandidatePanels.isEmpty() || !m_inputMethodHelper)
-        return;
-
-    auto *focusSurface = m_inputMethodHelper->textInputFocusSurface();
-    auto *rootContainer = m_shellHandler->rootSurfaceContainer();
-    auto *focusWrapper = focusSurface ? rootContainer->getSurface(focusSurface) : nullptr;
-    if (!focusWrapper)
-        return;
-    auto *output = focusWrapper->ownsOutput();
-    if (!output)
+    if (m_imCandidatePanels.isEmpty() || !m_inputMethodHelper || !m_focusWrapper)
         return;
 
     const QRect cursorRect = m_inputMethodHelper->textInputCursorRect();
+    // A caret may have zero width.
+    if (cursorRect.height() <= 0)
+        return;
+
+    // A window can span outputs or move without another text-input commit.
+    // Select the output containing the caret before clamping the panel.
     const QPointF surfacePoint(cursorRect.x(), cursorRect.y() + cursorRect.height());
-    const QPointF pos = focusWrapper->mapToGlobal(focusWrapper->mapFromSurface(surfacePoint));
-    arrangeIMCandidatePanels(output, pos);
+    const QPointF anchor = m_focusWrapper->mapToGlobal(m_focusWrapper->mapFromSurface(surfacePoint));
+    auto *output = m_focusWrapper->type() == SurfaceWrapper::Type::Layer
+        ? m_focusWrapper->ownsOutput()
+        : m_shellHandler->rootSurfaceContainer()->outputForAnchor(anchor);
+    if (output)
+        arrangeIMCandidatePanels(output, anchor);
 }
 
 #ifndef DISABLE_XWAYLAND

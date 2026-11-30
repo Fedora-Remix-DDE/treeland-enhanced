@@ -1207,7 +1207,7 @@ void ShellHandler::updateInputPopupParent(SurfaceWrapper *wrapper, WInputPopupSu
         return;
     }
     parentWrapper->addSubSurface(wrapper);
-    wrapper->setOwnsOutput(parentWrapper->ownsOutput());
+    wrapper->updateInputPopupPosition();
 }
 
 void ShellHandler::onInputPopupParentSurfaceChanged()

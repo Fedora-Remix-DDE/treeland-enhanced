@@ -220,6 +220,7 @@ public:
 
     Type type() const;
     SurfaceWrapper *parentSurface() const;
+    void updateInputPopupPosition();
 
     Output *ownsOutput() const;
     void setOwnsOutput(Output *newOwnsOutput);

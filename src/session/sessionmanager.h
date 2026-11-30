@@ -70,7 +70,9 @@ Q_SIGNALS:
     void activeSessionCleared();
     void sessionLock(Session *session);
     void sessionUnlock(Session *session);
+#ifndef DISABLE_XWAYLAND
     void xwaylandAuthChanged();
+#endif
 
 private:
     static inline std::optional<uid_t> s_bootstrapUidOverride = std::nullopt;
