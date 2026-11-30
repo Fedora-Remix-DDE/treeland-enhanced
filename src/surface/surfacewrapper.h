@@ -694,6 +694,7 @@ private:
     void onXWaylandRequestActivate();
     void scheduleActiveXWaylandRaise();
     void raiseActiveXWaylandStacking();
+    void restackXWaylandFamily();
     SurfaceWrapper *lowestXWaylandSurfaceAbove() const;
 #endif
     void updateSizeCapabilities();
