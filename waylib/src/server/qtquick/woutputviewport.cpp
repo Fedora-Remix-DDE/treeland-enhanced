@@ -392,9 +392,16 @@ void WOutputViewport::resetTargetRect()
 
 QTransform WOutputViewport::sourceRectToTargetRectTransfrom() const
 {
+    QSize pixelSize = output()->size();
+    // While an external commit is staging a new mode, map to the pending
+    // resolution so the frame rendered for that commit uses the new size.
+    if (auto *renderWindow = outputRenderWindow()) {
+        if (auto *helper = renderWindow->getOutputHelper(const_cast<WOutputViewport *>(this)))
+            pixelSize = helper->pendingSize();
+    }
     return WBufferRenderer::inputMapToOutput(effectiveSourceRect(),
                                              targetRect(),
-                                             output()->size(),
+                                             pixelSize,
                                              devicePixelRatio());
 }
 
