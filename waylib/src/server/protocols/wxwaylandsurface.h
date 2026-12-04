@@ -127,6 +127,10 @@ public:
     bool isModal() const;
     WindowTypes windowTypes() const;
     bool isPopupLike() const;
+    // Drop the negative on-demand _NET_WM_WINDOW_TYPE cache. Called when the
+    // raw property notify tells us wlroots may have missed the window-type
+    // event.
+    void invalidatePopupTypeCache();
     DecorationsFlags decorationsFlags() const;
     DecorationsFlags effectiveDecorationsFlags(xcb_atom_t noTitlebarAtom = XCB_ATOM_NONE) const;
 

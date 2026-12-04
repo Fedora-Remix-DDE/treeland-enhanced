@@ -860,7 +860,42 @@ void ShellHandler::ensureXwaylandWrapper(WXWaylandSurface *surface, const QStrin
                      &WXWaylandSurface::windowTypesChanged,
                      wrapper,
                      updateSurfaceWithParentContainer);
+    // XWayland may publish _NET_WM_WINDOW_TYPE after the native surface is
+    // created; wlroots then leaves window_type_len empty and does not emit
+    // set_window_type.  Re-check on the raw property notify as well.
+    if (auto *xwayland = surface->xwayland()) {
+        QObject::connect(xwayland,
+                         &WXWayland::windowPropertyChanged,
+                         wrapper,
+                         [surfaceGuard, wrapperGuard, updateSurfaceWithParentContainer](
+                             WXWaylandSurface *changed, xcb_atom_t atom) {
+            if (!surfaceGuard || !wrapperGuard || changed != surfaceGuard.data())
+                return;
+            auto *xwayland = changed->xwayland();
+            if (xwayland
+                && atom == xwayland->atom(QByteArrayLiteral("_NET_WM_WINDOW_TYPE"))) {
+                changed->invalidatePopupTypeCache();
+                updateSurfaceWithParentContainer();
+                if (!wrapperGuard)
+                    return;
+                wrapperGuard->updateXWaylandSkipFlags();
+            }
+        });
+    }
+    surface->invalidatePopupTypeCache();
     updateSurfaceWithParentContainer();
+    // Also re-check once after the current X11 event batch: the property may
+    // already have been set before this callback but still be invisible to the
+    // synchronous read above.
+    QTimer::singleShot(0, wrapper, [surfaceGuard, wrapperGuard, updateSurfaceWithParentContainer] {
+        if (!surfaceGuard || !wrapperGuard)
+            return;
+        surfaceGuard->invalidatePopupTypeCache();
+        updateSurfaceWithParentContainer();
+        if (!wrapperGuard)
+            return;
+        wrapperGuard->updateXWaylandSkipFlags();
+    });
     Q_ASSERT(wrapper->parentItem());
     const auto initialState = surface->handle()->fullscreen
         ? SurfaceWrapper::State::Fullscreen

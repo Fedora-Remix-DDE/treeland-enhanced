@@ -1231,19 +1231,16 @@ void Output::unconstrainPopupSurface(SurfaceWrapper *surface)
 
 void Output::adjustToOutputBounds(QPointF &pos, const QRectF &normalGeo, const QRectF &outputRect) const
 {
-    if (pos.x() + normalGeo.width() > outputRect.right() - POPUP_EDGE_MARGIN) {
-        pos.setX(outputRect.right() - normalGeo.width() - POPUP_EDGE_MARGIN);
-    }
-    if (pos.x() < outputRect.left() + POPUP_EDGE_MARGIN) {
-        pos.setX(outputRect.left() + POPUP_EDGE_MARGIN);
-    }
+    // A popup wider/taller than the usable output cannot be fully fitted while
+    // keeping both margins.  Align it to the output edge instead of producing a
+    // negative position and pushing the opposite side farther off-screen.
+    const qreal minX = outputRect.left() + POPUP_EDGE_MARGIN;
+    const qreal maxX = outputRect.right() - normalGeo.width() - POPUP_EDGE_MARGIN;
+    pos.setX(maxX < minX ? outputRect.left() : qBound(minX, pos.x(), maxX));
 
-    if (pos.y() + normalGeo.height() > outputRect.bottom() - POPUP_EDGE_MARGIN) {
-        pos.setY(outputRect.bottom() - normalGeo.height() - POPUP_EDGE_MARGIN);
-    }
-    if (pos.y() < outputRect.top() + POPUP_EDGE_MARGIN) {
-        pos.setY(outputRect.top() + POPUP_EDGE_MARGIN);
-    }
+    const qreal minY = outputRect.top() + POPUP_EDGE_MARGIN;
+    const qreal maxY = outputRect.bottom() - normalGeo.height() - POPUP_EDGE_MARGIN;
+    pos.setY(maxY < minY ? outputRect.top() : qBound(minY, pos.y(), maxY));
 }
 
 void Output::handleLayerShellPopup(SurfaceWrapper *surface,
@@ -1329,7 +1326,7 @@ void Output::arrangePopupSurface(SurfaceWrapper *surface)
 
 void Output::arrangePopupSurfaceWith(SurfaceWrapper *surface, SurfaceWrapper *placementParent)
 {
-    if (!placementParent) {
+    if (!placementParent || !placementParent->surfaceItem()) {
         //  When an input popup is still alive while its parent text-input client is being torn down,
         //  arrangePopupSurface() can run in a transient state where parentSurface is temporarily unavailable.
         qCWarning(lcTlSurface) << "[popup] skip arrangePopupSurface: missing parent surface"

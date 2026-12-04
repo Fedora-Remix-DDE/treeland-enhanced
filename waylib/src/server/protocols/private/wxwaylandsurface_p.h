@@ -64,6 +64,9 @@ public:
     QRect lastRequestConfigureGeometry;
     WXWaylandSurface::ConfigureFlags lastRequestConfigureFlags = {0};
     WXWaylandSurface::WindowTypes windowTypes = {0};
+    // A negative on-demand read of _NET_WM_WINDOW_TYPE is valid until the
+    // property is published or the native window-type event arrives.
+    mutable bool popupTypePropertyRead = false;
     QRegion clipShapeRegion;
     QVariantList clipShape;
     bool hasClipShape = false;
