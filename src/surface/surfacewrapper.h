@@ -493,6 +493,10 @@ public:
     bool isSnapMask() const;
     void setSnapMask(bool snapMask);
     bool isInputPopupLike() const;
+    // Override-redirect X11 menu/tooltip/combo windows.  Their X11 root
+    // coordinates are client-owned; the compositor must only move the scene
+    // item and never echo that scene position back with a configure request.
+    bool isXWaylandPopupLike() const;
  
     static constexpr QLatin1StringView DesktopScope{"dde-shell/desktop"};
     static constexpr QLatin1StringView LaunchpadScope{"dde-shell/launchpad"};

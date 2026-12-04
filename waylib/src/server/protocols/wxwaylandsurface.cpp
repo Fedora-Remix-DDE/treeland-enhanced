@@ -12,6 +12,7 @@
 #include <sys/syscall.h>
 
 #include <climits>
+#include <cstring>
 
 #include <wlr_all.h>
 
@@ -601,7 +602,58 @@ bool WXWaylandSurface::isPopupLike() const
         | NET_WM_WINDOW_TYPE_POPUP_MENU
         | NET_WM_WINDOW_TYPE_COMBO
         | NET_WM_WINDOW_TYPE_TOOLTIP;
-    return d->windowTypes & popupTypes;
+
+    // updateWindowTypes() may have run before _NET_WM_WINDOW_TYPE was set:
+    // wlroots can create the native surface at CreateNotify, while the client
+    // sets the property just before mapping it.  XWayland then leaves
+    // window_type_len at zero for an override-redirect menu.  Read the native
+    // property as a fallback so classification does not depend on that race.
+    WindowTypes types = d->windowTypes;
+    auto addType = [&types](WXWayland::XcbAtom type) {
+        switch (type) {
+        case WXWayland::_NET_WM_WINDOW_TYPE_DROPDOWN_MENU:
+            types |= NET_WM_WINDOW_TYPE_DROPDOWN_MENU;
+            break;
+        case WXWayland::_NET_WM_WINDOW_TYPE_POPUP_MENU:
+            types |= NET_WM_WINDOW_TYPE_POPUP_MENU;
+            break;
+        case WXWayland::_NET_WM_WINDOW_TYPE_COMBO:
+            types |= NET_WM_WINDOW_TYPE_COMBO;
+            break;
+        case WXWayland::_NET_WM_WINDOW_TYPE_TOOLTIP:
+            types |= NET_WM_WINDOW_TYPE_TOOLTIP;
+            break;
+        default:
+            break;
+        }
+    };
+
+    if (auto *handle = d->handle()) {
+        // Fast path: an override-redirect transient is a popup even when XWM
+        // has not parsed _NET_WM_WINDOW_TYPE yet.  This also keeps xChanged()
+        // from doing an XCB round-trip on every menu move.
+        if (isBypassManager() && handle->parent)
+            return true;
+
+        for (size_t i = 0; i < handle->window_type_len; ++i)
+            addType(d->xwayland->atomType(handle->window_type[i]));
+
+        if (handle->window_type_len == 0 && (handle->parent || handle->override_redirect)) {
+            const QByteArray data = d->xwayland->windowProperty(
+                handle->window_id,
+                d->xwayland->atom(QByteArrayLiteral("_NET_WM_WINDOW_TYPE")),
+                XCB_ATOM_ATOM);
+            const qsizetype count = data.size() / qsizetype(sizeof(xcb_atom_t));
+            for (qsizetype i = 0; i < count; ++i) {
+                xcb_atom_t value = XCB_ATOM_NONE;
+                memcpy(&value, data.constData() + i * sizeof(xcb_atom_t), sizeof(value));
+                addType(d->xwayland->atomType(value));
+            }
+            if (types != d->windowTypes)
+                const_cast<WXWaylandSurfacePrivate *>(d)->windowTypes = types;
+        }
+    }
+    return types & popupTypes;
 }
 
 WXWaylandSurface::DecorationsFlags WXWaylandSurface::decorationsFlags() const

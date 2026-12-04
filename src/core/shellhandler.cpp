@@ -247,6 +247,11 @@ void ShellHandler::updateWrapperContainer(SurfaceWrapper *wrapper, WSurface *par
         }
         // Plain containers do not initialize surfaces like Workspace does.
         wrapper->setHasInitializeContainer(true);
+        // The first arrange may have run while the wrapper was still in a
+        // workspace; place it again from the parent anchor now that the popup
+        // container is known.
+        if (auto *output = wrapper->ownsOutput())
+            output->arrangePopupSurface(wrapper);
         return;
     }
 #endif
@@ -860,7 +865,29 @@ void ShellHandler::ensureXwaylandWrapper(WXWaylandSurface *surface, const QStrin
                      &WXWaylandSurface::windowTypesChanged,
                      wrapper,
                      updateSurfaceWithParentContainer);
+    // XWayland may publish _NET_WM_WINDOW_TYPE after the native surface is
+    // created; wlroots then leaves window_type_len empty and does not emit
+    // set_window_type.  Re-check on the raw property notify as well.
+    if (auto *xwayland = surface->xwayland()) {
+        QObject::connect(xwayland,
+                         &WXWayland::windowPropertyChanged,
+                         wrapper,
+                         [surfaceGuard, updateSurfaceWithParentContainer](WXWaylandSurface *changed,
+                                                                          xcb_atom_t atom) {
+            if (!surfaceGuard || changed != surfaceGuard.data())
+                return;
+            auto *xwayland = changed->xwayland();
+            if (xwayland
+                && atom == xwayland->atom(QByteArrayLiteral("_NET_WM_WINDOW_TYPE"))) {
+                updateSurfaceWithParentContainer();
+            }
+        });
+    }
     updateSurfaceWithParentContainer();
+    // Also re-check once after the current X11 event batch: the property may
+    // already have been set before this callback but still be invisible to the
+    // synchronous read above.
+    QTimer::singleShot(0, wrapper, updateSurfaceWithParentContainer);
     Q_ASSERT(wrapper->parentItem());
     const auto initialState = surface->handle()->fullscreen
         ? SurfaceWrapper::State::Fullscreen

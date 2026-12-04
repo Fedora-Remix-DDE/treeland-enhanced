@@ -557,7 +557,10 @@ void SurfaceWrapper::setup()
                 &WXWaylandSurfaceItem::implicitPositionChanged,
                 this,
                 [this, xwaylandSurfaceItem]() {
-                    if (m_xwaylandPositionFromSurface) {
+                    // X11 popup-like surfaces are arranged by Output from the
+                    // popup anchor, because their absolute X11 geometry does
+                    // not include the parent's compositor-side decoration.
+                    if (m_xwaylandPositionFromSurface && !isXWaylandPopupLike()) {
                         QScopedValueRollback<bool> guard(m_applyingXwaylandImplicitPosition, true);
                         moveNormalGeometryInOutput(xwaylandSurfaceItem->implicitPosition());
                     }
@@ -583,11 +586,15 @@ void SurfaceWrapper::setup()
                 });
 
         connect(this, &QQuickItem::xChanged, xwaylandSurface, [this, xwaylandSurfaceItem]() {
-            xwaylandSurfaceItem->moveTo(position(), !m_applyingXwaylandImplicitPosition);
+            xwaylandSurfaceItem->moveTo(position(),
+                                        !m_applyingXwaylandImplicitPosition
+                                            && !isXWaylandPopupLike());
         });
 
         connect(this, &QQuickItem::yChanged, xwaylandSurface, [this, xwaylandSurfaceItem]() {
-            xwaylandSurfaceItem->moveTo(position(), !m_applyingXwaylandImplicitPosition);
+            xwaylandSurfaceItem->moveTo(position(),
+                                        !m_applyingXwaylandImplicitPosition
+                                            && !isXWaylandPopupLike());
         });
 
         auto requestPos = xwaylandSurface->requestConfigureGeometry().topLeft();
@@ -1762,6 +1769,18 @@ bool SurfaceWrapper::takePendingActivation(WSeat *&seat)
 bool SurfaceWrapper::isInputPopupLike() const
 {
     return m_type == Type::InputPopup || m_isIMCandidatePanel;
+}
+
+bool SurfaceWrapper::isXWaylandPopupLike() const
+{
+#ifndef DISABLE_XWAYLAND
+    if (m_type != Type::XWayland)
+        return false;
+    auto *x11Surface = qobject_cast<WXWaylandSurface *>(m_shellSurface.data());
+    return x11Surface && x11Surface->isPopupLike();
+#else
+    return false;
+#endif
 }
 
 bool SurfaceWrapper::isIMCandidatePanel() const

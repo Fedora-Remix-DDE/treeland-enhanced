@@ -32,6 +32,10 @@
 #include <wsurfaceitem.h>
 #include <wxdgpopupsurface.h>
 #include <wxdgpopupsurfaceitem.h>
+#ifndef DISABLE_XWAYLAND
+#include <wxwaylandsurface.h>
+#include <wxwaylandsurfaceitem.h>
+#endif
 
 #include <QQmlEngine>
 
@@ -706,6 +710,22 @@ void Output::addSurface(SurfaceWrapper *surface)
                 arrangePopupSurface(surface);
             });
         }
+#ifndef DISABLE_XWAYLAND
+        else if (surface->type() == SurfaceWrapper::Type::XWayland) {
+            auto *x11PopupSurfaceItem = qobject_cast<WXWaylandSurfaceItem *>(surface->surfaceItem());
+            connect(x11PopupSurfaceItem, &WXWaylandSurfaceItem::implicitPositionChanged, this, [surface, this] {
+                // X11 override-redirect geometry is client-owned.  Re-arrange
+                // from the new parent-relative anchor instead of applying the
+                // raw X11 root position to the scene.  The window type may only
+                // be published after this connection is made, so classify here.
+                if (!surface->isXWaylandPopupLike() || surface->ownsOutput() != this
+                    || !surface->parentSurface()) {
+                    return;
+                }
+                arrangePopupSurface(surface);
+            });
+        }
+#endif
     }
 }
 
@@ -921,6 +941,16 @@ void Output::arrangeNonLayerSurface(SurfaceWrapper *surface,
         }
     } areaRecord{ surface, validGeo, !preMigrationPass };
 
+    // X11 menu/tooltip/combo windows are override-redirect surfaces.  Their
+    // parent is already recorded by ShellHandler; place them through the same
+    // parent-relative anchor + output-clamp path as xdg popups, so the parent's
+    // compositor-side titlebar and the on-screen constraint are both applied.
+    if (surface->isXWaylandPopupLike() && surface->parentSurface()) {
+        areaRecord.discard();
+        arrangePopupSurface(surface);
+        return;
+    }
+
     if (surface->positionAutomatic()) {
         if (normalGeo.isEmpty())
             return;
@@ -1091,7 +1121,7 @@ namespace {
 // Both popup kinds report surface coordinates: implicitPosition comes from
 // wlr_xdg_popup_get_position(), and cursorRect is the IME client's raw surface
 // rect. calculateBasePosition() maps that space onto the parent wrapper.
-std::optional<QPointF> popupDPos(SurfaceWrapper *surface)
+std::optional<QPointF> popupDPos(SurfaceWrapper *surface, SurfaceWrapper *placementParent)
 {
     using Type = SurfaceWrapper::Type;
     if (surface->type() == Type::XdgPopup) {
@@ -1105,6 +1135,28 @@ std::optional<QPointF> popupDPos(SurfaceWrapper *surface)
         if (shell)
             return shell->cursorRect().bottomLeft();
     }
+
+#ifndef DISABLE_XWAYLAND
+    if (surface->type() == Type::XWayland) {
+        auto *popup = qobject_cast<WXWaylandSurface *>(surface->shellSurface());
+        auto *parent = placementParent
+            ? qobject_cast<WXWaylandSurface *>(placementParent->shellSurface())
+            : nullptr;
+        if (popup && popup->isPopupLike() && parent) {
+            // X11 override-redirect windows use X11 root coordinates.  Their
+            // parent is another X11 surface, so the delta is the client's
+            // anchor in the parent's surface space.  Scale it into scene space;
+            // WSurfaceItem::mapFromSurface() assumes ratio 1 for XWayland.
+            const auto *parentItem = placementParent->surfaceItem();
+            if (!parentItem)
+                return std::nullopt;
+            const qreal ratio = parentItem->surfaceSizeRatio();
+            if (ratio <= 0)
+                return std::nullopt;
+            return QPointF(popup->geometry().topLeft() - parent->geometry().topLeft()) / ratio;
+        }
+    }
+#endif
 
     qCWarning(lcTlOutput) << " Invalid popup surface type:" << surface->type();
     return std::nullopt;
@@ -1149,19 +1201,16 @@ QPointF Output::calculateBasePosition(SurfaceWrapper *surface,
 
 void Output::adjustToOutputBounds(QPointF &pos, const QRectF &normalGeo, const QRectF &outputRect) const
 {
-    if (pos.x() + normalGeo.width() > outputRect.right() - POPUP_EDGE_MARGIN) {
-        pos.setX(outputRect.right() - normalGeo.width() - POPUP_EDGE_MARGIN);
-    }
-    if (pos.x() < outputRect.left() + POPUP_EDGE_MARGIN) {
-        pos.setX(outputRect.left() + POPUP_EDGE_MARGIN);
-    }
+    // A popup wider/taller than the usable output cannot be fully fitted while
+    // keeping both margins.  Align it to the output edge instead of producing a
+    // negative position and pushing the opposite side farther off-screen.
+    const qreal minX = outputRect.left() + POPUP_EDGE_MARGIN;
+    const qreal maxX = outputRect.right() - normalGeo.width() - POPUP_EDGE_MARGIN;
+    pos.setX(maxX < minX ? outputRect.left() : qBound(minX, pos.x(), maxX));
 
-    if (pos.y() + normalGeo.height() > outputRect.bottom() - POPUP_EDGE_MARGIN) {
-        pos.setY(outputRect.bottom() - normalGeo.height() - POPUP_EDGE_MARGIN);
-    }
-    if (pos.y() < outputRect.top() + POPUP_EDGE_MARGIN) {
-        pos.setY(outputRect.top() + POPUP_EDGE_MARGIN);
-    }
+    const qreal minY = outputRect.top() + POPUP_EDGE_MARGIN;
+    const qreal maxY = outputRect.bottom() - normalGeo.height() - POPUP_EDGE_MARGIN;
+    pos.setY(maxY < minY ? outputRect.top() : qBound(minY, pos.y(), maxY));
 }
 
 void Output::handleLayerShellPopup(SurfaceWrapper *surface,
@@ -1174,14 +1223,12 @@ void Output::handleLayerShellPopup(SurfaceWrapper *surface,
     }
 
     auto parentOutput = placementParent->ownsOutput()->outputItem();
-    auto dPos = popupDPos(surface);
+    auto dPos = popupDPos(surface, placementParent);
     if (!dPos.has_value())
         return;
 
+    // (0,0) is a valid scene position; do not use QPointF::isNull() here.
     QPointF pos = calculateBasePosition(surface, placementParent, dPos.value());
-    if (pos.isNull()) {
-        return;
-    }
 
     QRectF outputRect(parentOutput->position(), parentOutput->size());
     adjustToOutputBounds(pos, normalGeo, outputRect);
@@ -1197,14 +1244,12 @@ void Output::handleRegularPopup(SurfaceWrapper *surface,
         return;
     }
 
-    auto dPos = popupDPos(surface);
+    auto dPos = popupDPos(surface, placementParent);
     if (!dPos.has_value())
         return;
 
+    // (0,0) is a valid scene position; do not use QPointF::isNull() here.
     QPointF pos = calculateBasePosition(surface, placementParent, dPos.value());
-    if (pos.isNull()) {
-        return;
-    }
 
     QRectF outputRect(targetOutput->position(), targetOutput->size());
 
@@ -1230,7 +1275,8 @@ void Output::clearPopupCache(SurfaceWrapper *surface)
         return;
     }
 
-    if (surface->type() == SurfaceWrapper::Type::XdgPopup || surface->isInputPopupLike()) {
+    if (surface->type() == SurfaceWrapper::Type::XdgPopup || surface->isInputPopupLike()
+        || surface->isXWaylandPopupLike()) {
         m_positionCache.remove(surface);
     }
 }
@@ -1245,7 +1291,7 @@ void Output::arrangePopupSurface(SurfaceWrapper *surface)
 
 void Output::arrangePopupSurfaceWith(SurfaceWrapper *surface, SurfaceWrapper *placementParent)
 {
-    if (!placementParent) {
+    if (!placementParent || !placementParent->surfaceItem()) {
         //  When an input popup is still alive while its parent text-input client is being torn down,
         //  arrangePopupSurface() can run in a transient state where parentSurface is temporarily unavailable.
         qCWarning(lcTlSurface) << "[popup] skip arrangePopupSurface: missing parent surface"
@@ -1263,7 +1309,7 @@ void Output::arrangePopupSurfaceWith(SurfaceWrapper *surface, SurfaceWrapper *pl
     if (surface->type() == SurfaceWrapper::Type::XdgPopup) {
         auto *outputAtCursor = WaylandServer::instance()->getOutputAtCursor();
         targetOutput = outputAtCursor ? outputAtCursor->outputItem() : nullptr;
-    } else if (surface->isInputPopupLike()) {
+    } else if (surface->isInputPopupLike() || surface->isXWaylandPopupLike()) {
         auto *parentOutput = placementParent->ownsOutput();
         targetOutput = parentOutput ? parentOutput->outputItem() : nullptr;
     }

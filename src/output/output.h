@@ -159,6 +159,10 @@ public:
     // Re-run placement of an input-method popup when the text-input surface
     // that owns the input method moves to another window or output.
     void retargetInputPopupSurface(SurfaceWrapper *popup, SurfaceWrapper *placementParent);
+    // Re-run placement of a popup from its parent-relative anchor.  ShellHandler
+    // calls this after an X11 menu/tooltip has been moved into PopupContainer,
+    // because its first placement may have run while it was still in a workspace.
+    void arrangePopupSurface(SurfaceWrapper *surface);
 
 Q_SIGNALS:
     void rotationOutputHandlerChanged();
@@ -204,7 +208,6 @@ private:
     void layoutSurface(SurfaceWrapper *surface, ArrangeReason reason);
     void handleSurfaceSizeChanged();
     void handleSurfaceContainerReady();
-    void arrangePopupSurface(SurfaceWrapper *surface);
     void arrangeNonLayerSurfaces(ArrangeReason reason, bool outputGeometryChanged = false);
     // Whether the work area the surfaces' restore rects are expressed in moved
     // since the last arrangeAllSurfaces(), i.e. whether that arrange has to migrate
