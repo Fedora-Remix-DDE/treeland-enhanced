@@ -1,6 +1,9 @@
 // Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 #include "treelandinit.h"
+#include "common/treelandlogging.h"
+
+#include <cstdio>
 
 #include <DGuiApplicationHelper>
 #include <QGuiApplication>
@@ -41,19 +44,77 @@ public:
         return &palette;
     }
 };
+
+bool envValueIs(const char *name, const char *expected)
+{
+    return qgetenv(name).trimmed().compare(QByteArray(expected), Qt::CaseInsensitive) == 0;
+}
+
+void abortOnRendererConflict(const QByteArray &message)
+{
+    // DLog's console appender is not registered until after preInit(), and
+    // Qt 6.12's fatal path aborts before a queued QDebug record reaches stderr.
+    // Write the diagnostic synchronously first so the failure is always
+    // visible in the journal/log even for this early startup error.
+    fprintf(stderr, "%s\n", message.constData());
+    fflush(stderr);
+    qCCritical(lcTlCore).noquote() << message;
+    qCFatal(lcTlCore).noquote() << message;
+}
+
+void validateRendererEnvironment()
+{
+    const QByteArray quickBackend = qgetenv("QT_QUICK_BACKEND").trimmed();
+    const QByteArray wlrRenderer = qgetenv("WLR_RENDERER").trimmed();
+    const QByteArray qsgRhiBackend = qgetenv("QSG_RHI_BACKEND").trimmed();
+    const bool quickSoftware =
+        quickBackend.compare("software", Qt::CaseInsensitive) == 0;
+
+    if (quickSoftware) {
+        if (wlrRenderer.compare("vulkan", Qt::CaseInsensitive) == 0
+            || wlrRenderer.compare("gles2", Qt::CaseInsensitive) == 0) {
+            abortOnRendererConflict(
+                QByteArrayLiteral("Conflicting renderer configuration:"
+                                  " QT_QUICK_BACKEND=software selects the Qt Quick software"
+                                  " scene graph, which conflicts with WLR_RENDERER=")
+                + wlrRenderer
+                + QByteArrayLiteral(". Use WLR_RENDERER=pixman or leave both unset for"
+                                    " auto-selection, or remove QT_QUICK_BACKEND=software"
+                                    " to use a GPU scene graph."));
+        }
+        if (!qsgRhiBackend.isEmpty()) {
+            abortOnRendererConflict(
+                QByteArrayLiteral("Conflicting renderer configuration:"
+                                  " QT_QUICK_BACKEND=software conflicts with QSG_RHI_BACKEND=")
+                + qsgRhiBackend
+                + QByteArrayLiteral(". Unset QSG_RHI_BACKEND or use a GPU scene graph."));
+        }
+    }
+
+    if (envValueIs("WLR_RENDERER", "pixman") && !qsgRhiBackend.isEmpty()) {
+        abortOnRendererConflict(
+            QByteArrayLiteral("Conflicting renderer configuration: WLR_RENDERER=pixman"
+                              " conflicts with QSG_RHI_BACKEND=")
+            + qsgRhiBackend
+            + QByteArrayLiteral(". Unset QSG_RHI_BACKEND or use WLR_RENDERER=gles2/vulkan."));
+    }
+}
 }
 
 std::unique_ptr<QGuiApplication> preInit(int &argc, char *argv[])
 {
     WLog::init();
+    validateRendererEnvironment();
     DTK_GUI_NAMESPACE::DGuiApplicationHelper::setAttribute(
         DTK_GUI_NAMESPACE::DGuiApplicationHelper::DontSaveApplicationTheme, true);
     WServer::initializeQPA({}, [](const QString &) {
         return static_cast<QPlatformTheme *>(new QDeepinTheme());
     });
-    if (WRenderHelper::hasVulkanSupport() && qgetenv("WLR_RENDERER") == "vulkan")
+    const bool softwareSceneGraph =
+        envValueIs("QT_QUICK_BACKEND", "software") || envValueIs("WLR_RENDERER", "pixman");
+    if (WRenderHelper::hasVulkanSupport() && envValueIs("WLR_RENDERER", "vulkan"))
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
-    else
+    else if (!softwareSceneGraph)
         QGuiApplication::setAttribute(Qt::AA_UseOpenGLES);
     QGuiApplication::setHighDpiScaleFactorRoundingPolicy(Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
     QGuiApplication::setQuitOnLastWindowClosed(false);
