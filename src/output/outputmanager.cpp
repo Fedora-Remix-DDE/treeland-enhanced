@@ -168,8 +168,15 @@ void OutputManager::selectSession(Session *session)
     for (auto *output : std::as_const(m_outputs)) {
         auto *viewport = ownOutputViewport(output->output());
         auto *window = viewport ? viewport->outputRenderWindow() : nullptr;
-        if (auto *helper = window ? window->getOutputHelper(viewport) : nullptr)
-            helper->setExtraState({});
+        if (auto *helper = window ? window->getOutputHelper(viewport) : nullptr) {
+            // dde-seatd can keep the session active across a VT switch, so the
+            // output/helper is not recreated. The kernel CRTC may have been
+            // left on the fbcon mode; only force a modeset when the kernel
+            // really diverged, otherwise the session switch itself would
+            // trigger an unnecessary modeset and flicker.
+            if (helper->kernelModeOutOfSync())
+                helper->forceModeset();
+        }
     }
     if (m_pendingOutputConfig.config && m_pendingOutputConfig.protocol) {
         m_pendingOutputConfig.protocol->sendResult(m_pendingOutputConfig.config, false);

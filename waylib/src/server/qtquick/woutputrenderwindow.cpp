@@ -1521,7 +1521,11 @@ WOutputRenderWindowPrivate::doRenderOutputs(wlr_output *needsFrameOutput, const 
         if (!helper->outputViewport()->depends().isEmpty())
             updateDirtyNodes();
 
-        wlr_buffer *buffer = helper->beginRender(helper->bufferRenderer(), helper->outputViewport()->output()->size(), format,
+        // Render at the size of the mode that is about to be committed. The
+        // swapchain and the scene must match the new mode so the mode change
+        // and its buffer are submitted together instead of leaving the old
+        // framebuffer on screen for another frame.
+        wlr_buffer *buffer = helper->beginRender(helper->bufferRenderer(), helper->pendingSize(), format,
                                                 WBufferRenderer::RedirectOpenGLContextDefaultFrameBufferObject,
                                                 helper->outputViewport()->colorLoadPolicy());
         Q_ASSERT(buffer == helper->bufferRenderer()->currentBuffer());

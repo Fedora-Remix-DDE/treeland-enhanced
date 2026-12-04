@@ -45,6 +45,10 @@ public:
     void setBuffer(wlr_buffer *buffer);
     wlr_buffer *buffer() const;
 
+    // Resolution the next frame must be rendered at. It follows a mode that
+    // is staged but not committed yet, so a mode change and its matching
+    // buffer can be submitted in the same commit.
+    QSize pendingSize() const;
 
     void setDamage(const pixman_region32 *damage);
     const pixman_region32 *damage() const;
@@ -82,6 +86,12 @@ public:
     void scheduleCommitJob(CommitJobWithState job, CommitStage stage);
     bool setExtraState(ExtraState state);
     ExtraState extraState() const;
+    // Make the next real commit a full modeset.  Used when the kernel CRTC
+    // may have been left on a different mode by a VT switch or fbcon.
+    void forceModeset();
+    // True when the kernel CRTC mode differs from the output's cached mode.
+    // Non-DRM outputs and outputs whose CRTC cannot be queried return false.
+    bool kernelModeOutOfSync() const;
 
     bool contentIsDirty() const;
     bool needsFrame() const;
