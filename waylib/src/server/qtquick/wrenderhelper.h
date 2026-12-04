@@ -10,6 +10,7 @@
 #include <QObject>
 #include <QQuickRenderTarget>
 #include <QSGRendererInterface>
+#include <QString>
 
 #include <memory>
 #ifdef ENABLE_VULKAN_RENDER
@@ -48,6 +49,19 @@ public:
     // this before changing the Qt graphics API so callers that queried the
     // default earlier (tests, embedders) cannot keep a stale backend.
     static void resetGraphicsApiCache();
+
+    // Result of setupRendererBackend(), reported once by the compositor after
+    // backend selection and before the real backend is created.
+    struct RendererBackendInfo {
+        QSGRendererInterface::GraphicsApi api = QSGRendererInterface::Unknown;
+        bool userSpecified = false;
+        QByteArray requestedBackend;
+        QString reason;
+        QString deviceName;
+        quint32 apiVersion = 0;
+        quint32 driverVersion = 0;
+    };
+    static const RendererBackendInfo &rendererBackendInfo();
 
     static wlr_buffer *toBuffer(wlr_renderer *renderer, QSGTexture *texture, QSGRendererInterface::GraphicsApi api);
 
