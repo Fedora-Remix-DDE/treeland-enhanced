@@ -18,6 +18,7 @@
 #include <QQuickWindow>
 #include <QGuiApplication>
 #include <QDebug>
+#include <QPointer>
 #include <QTimer>
 #include <QHash>
 
@@ -630,14 +631,37 @@ void WSeatPrivate::on_start_drag(wlr_drag *drag)
     dragSurface = nullptr;
 
     if (drag->icon) {
-        auto *surface = drag->icon->surface;
+        auto *icon = drag->icon;
+        auto *surface = icon->surface;
         auto *wsurface = new WSurface(surface);
         // The seat created the surface, so it releases it when the native
         // object dies (owner rule; no self-deletion in WSurface).
-        wsurface->listeners(q_ptr)->add(&surface->events.destroy, this,
-            [this](void *) { delete dragSurface; });
+        //
+        // Follow the drag icon's lifetime, not the client wl_surface's.  A
+        // Wayland source is only required to destroy the icon surface after
+        // dnd_finished/cancelled, and a broken XWayland target can leave that
+        // event pending forever.  wlr_drag_icon is destroyed by wlroots both
+        // when the drag ends and when the surface is destroyed, so this is the
+        // single lifecycle point that guarantees the compositor stops
+        // presenting the icon at the end of the drag.
+        wsurface->listeners(q_ptr)->add(&icon->events.destroy, this,
+            [this, q, wsurface](void *) {
+                if (dragSurface == wsurface) {
+                    dragSurface = nullptr;
+                    // requestDrag() is the start-of-drag signal consumed by
+                    // DragController, which requires seat->drag to be alive.
+                    // The icon can be destroyed after seat->drag is already
+                    // NULL, so notify the cursor through the separate
+                    // drag-surface signal.
+                    Q_EMIT q->dragSurfaceChanged(nullptr);
+                }
+                // Always release the wrapper and its listener, even if a new
+                // drag has already replaced dragSurface.
+                delete wsurface;
+            });
         dragSurface = wsurface;
     }
+    Q_EMIT q->dragSurfaceChanged(dragSurface.get());
     Q_EMIT q->requestDrag(dragSurface.get());
 }
 
@@ -1433,8 +1457,14 @@ void WSeat::setAlwaysUpdateHoverTarget(bool newIgnoreSurfacePointerEventExclusiv
         for (WInputDevice *device : std::as_const(d->deviceList)) {
             // Qt will auto grab the pointer event for QQuickItem when mouse pressed
             // until mouse released. But we want always update the HoverEnter/Leave's
-            // WSurfaceItem between drag move.
-            if (device->exclusiveGrabber() == device->hoverTarget())
+            // WSurfaceItem between drag move.  The grabber is not guaranteed to
+            // match hoverTarget when the drag starts from a popup: the popup can be
+            // opened and receive the press without a matching HoverEnter, and then
+            // Qt would keep delivering the drag's mouse moves to the popup item
+            // instead of the surface under the cursor.  Release the implicit grab
+            // unconditionally for pointer devices so that hover, and therefore the
+            // wlr drag focus, can follow the surface under the cursor.
+            if (device->type() == WInputDevice::Type::Pointer)
                 device->setExclusiveGrabber(nullptr);
         }
     } else {
@@ -1478,8 +1508,60 @@ void WSeat::notifyButton(WCursor *cursor, WInputDevice *device, Qt::MouseButton 
         Q_ASSERT(e.isEndEvent());
     e.setTimestamp(timestamp);
 
+    QPointer<WSeat> seatGuard(this);
+    auto *seat = handle();
+    const uint32_t buttonsBefore = seat ? seat->pointer_state.button_count : 0;
+
     if (w)
         QCoreApplication::sendEvent(w, &e);
+
+    // A QML handler can tear down the session (and this seat) while the event
+    // is being dispatched. Do not touch the seat after that point unless it
+    // is still alive.
+    if (!seatGuard)
+        return;
+    seat = seatGuard->handle();
+    if (!seat)
+        return;
+
+    // A pointer release during a pointer drag must always end the drag,
+    // even when Qt delivers the event to an item which does not forward it to
+    // WSeat (a panel/dock QML item, a window decoration, or a QML overlay).
+    // In that case the drag grab never sees the release and the drag icon
+    // stays grabbed forever. If the drag is still alive after the Qt
+    // dispatch, feed the release to the drag grab directly.
+    if (state != WL_POINTER_BUTTON_STATE_RELEASED || !seat || !seat->drag
+        || seat->drag->grab_type != WLR_DRAG_GRAB_KEYBOARD_POINTER
+        || seat->drag->cancelling) {
+        return;
+    }
+
+    const uint32_t nativeButton = WCursor::toNativeButton(button);
+    if (seat->pointer_state.button_count == buttonsBefore
+        && buttonsBefore > 0) {
+        // The button state did not change, so the Qt dispatch swallowed the
+        // release before it reached WSeat. Deliver it once through the seat
+        // so the grab sees the normal press/release sequence.
+        wlr_seat_pointer_notify_button(seat, timestamp, nativeButton,
+                                       WL_POINTER_BUTTON_STATE_RELEASED);
+        qCDebug(lcWlSeat) << "Fallback release delivered through the seat"
+                          << "button" << nativeButton
+                          << "remaining buttons" << seat->pointer_state.button_count;
+    }
+
+    // notifyButton() may have freed the drag, or the release may have gone to
+    // another grab while the drag stayed alive. In the latter case the button
+    // state is now empty and the normal notify path would drop the release
+    // before reaching the drag grab, so invoke the grab directly.
+    auto *drag = seat->drag;
+    if (drag && !drag->cancelling && seat->pointer_state.button_count == 0
+        && drag->pointer_grab.interface && drag->pointer_grab.interface->button) {
+        drag->pointer_grab.interface->button(&drag->pointer_grab, timestamp,
+                                             nativeButton,
+                                             WL_POINTER_BUTTON_STATE_RELEASED);
+        qCDebug(lcWlSeat) << "Fallback release delivered directly to the drag grab"
+                          << "button" << nativeButton;
+    }
 }
 
 void WSeat::notifyAxis(WCursor *cursor, WInputDevice *device, wl_pointer_axis_source_t source,

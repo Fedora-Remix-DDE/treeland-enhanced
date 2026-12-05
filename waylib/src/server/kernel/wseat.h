@@ -150,6 +150,10 @@ Q_SIGNALS:
     void requestCursorShape(WAYLIB_SERVER_NAMESPACE::WGlobal::CursorShape shape);
     void requestCursorSurface(WAYLIB_SERVER_NAMESPACE::WSurface *surface, const QPoint &hotspot);
     void requestDrag(WAYLIB_SERVER_NAMESPACE::WSurface *surface);
+    // The icon surface currently presented for a drag. Unlike requestDrag,
+    // this is also cleared when the drag ends while the client keeps its icon
+    // wl_surface alive.
+    void dragSurfaceChanged(WAYLIB_SERVER_NAMESPACE::WSurface *surface);
     void alwaysUpdateHoverTargetChanged();
     void relativePointerMotion(uint32_t timestamp, const QPointF &delta,
                                 const QPointF &unacceleratedDelta);
