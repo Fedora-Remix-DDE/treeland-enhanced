@@ -2,57 +2,78 @@
 // SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 #include "wayland-cursor-shape-v1.h"
 #include "server-bridge.h"
+#include "core/shellhandler.h"
 #include "core/waylandserver.h"
-#include <wbackend.h>
-#include <protocols/wcursorshapemanagerv1.h>
+#include "surface/surfacewrapper.h"
 
-#include <wlr/types/wlr_cursor_shape_v1.h>
+#include <wbackend.h>
+#include <wglobal.h>
+#include <wseat.h>
+#include <wsurfaceitem.h>
+
+#include <QPointer>
+#include <QPointF>
+#include <QtMath>
 
 WAYLIB_SERVER_USE_NAMESPACE
 
 namespace {
-WCursorShapeManagerV1 *cursorShapeManager = nullptr;
+QPointer<SurfaceWrapper> g_wrapper;
 
-struct CursorShapeRequestCapture {
-    bool received;
-    uint32_t shape;
-    int deviceType;
-    struct wl_listener listener;
-} cursorShapeRequestCapture;
-
-static void handleRequestSetShape(struct wl_listener *listener, void *data)
-{
-    (void)listener;
-    auto *event = static_cast<
-        wlr_cursor_shape_manager_v1_request_set_shape_event *>(data);
-    cursorShapeRequestCapture.received = true;
-    cursorShapeRequestCapture.shape = static_cast<uint32_t>(event->shape);
-    cursorShapeRequestCapture.deviceType = static_cast<int>(event->device_type);
-}
+constexpr int OutsideDistance = 300;
 }
 
 void protocol_test_setup(WaylandServer *server)
 {
     add_headless_output(server->backend(), false);
-
     attach_test_pointer_device(server);
 
-    cursorShapeRequestCapture.received = false;
-    cursorShapeRequestCapture.shape = 0;
-    cursorShapeRequestCapture.deviceType = 0;
-    cursorShapeRequestCapture.listener.notify = handleRequestSetShape;
+    QObject::connect(server->shellHandler(),
+                     &ShellHandler::surfaceWrapperAdded,
+                     server,
+                     [](SurfaceWrapper *wrapper) {
+                         if (wrapper->type() == SurfaceWrapper::Type::XdgToplevel)
+                             g_wrapper = wrapper;
+                     });
+}
 
-    cursorShapeManager = find_server_interface<WCursorShapeManagerV1>(server);
-    if (cursorShapeManager && cursorShapeManager->handle()) {
-        wl_signal_add(&cursorShapeManager->handle()->events.request_set_shape,
-                      &cursorShapeRequestCapture.listener);
-    }
+void cursor_shape_read_geometry(void *data)
+{
+    auto *state = static_cast<struct cursor_shape_geometry *>(data);
+    state->valid = 0;
+    if (!g_wrapper || !g_wrapper->surfaceItem())
+        return;
+
+    auto *item = g_wrapper->surfaceItem();
+    if (item->width() <= 0 || item->height() <= 0)
+        return;
+
+    const QPointF center = item->mapToScene(QPointF(item->width() / 2.0, item->height() / 2.0));
+    const int halfWidth = qCeil(item->width() / 2.0);
+    const bool roomOnTheRight = center.x() + halfWidth + OutsideDistance < 1920 - 10;
+    state->valid = 1;
+    state->x = qRound(center.x());
+    state->y = qRound(center.y());
+    state->outside_x = roomOnTheRight ? qRound(center.x()) + halfWidth + OutsideDistance
+                                      : qRound(center.x()) - halfWidth - OutsideDistance;
+    state->outside_y = state->y;
+}
+
+void cursor_shape_warp_pointer(void *data)
+{
+    auto *warp = static_cast<struct cursor_shape_warp *>(data);
+    WaylandServer::instance()->setCursorPosition(QPointF(warp->x, warp->y));
 }
 
 void cursor_shape_read_server_state(void *data)
 {
     auto *state = static_cast<struct cursor_shape_server_state *>(data);
-    state->valid = cursorShapeRequestCapture.received ? 1 : 0;
-    state->shape = cursorShapeRequestCapture.shape;
-    state->device_type = cursorShapeRequestCapture.deviceType;
+    auto *seat = WaylandServer::instance()->seat();
+    if (!seat)
+        return;
+    state->requested_shape = static_cast<int>(seat->requestedCursorShape());
+    state->has_cursor_surface = seat->requestedCursorSurface() != nullptr ? 1 : 0;
+    state->default_shape = static_cast<int>(WGlobal::CursorShape::Default);
+    state->pointer_shape = static_cast<int>(WGlobal::CursorShape::Pointer);
+    state->text_shape = static_cast<int>(WGlobal::CursorShape::Text);
 }

@@ -23,6 +23,7 @@ add_subdirectory(drm)
 add_subdirectory(pointer-injected-motion)
 # A client that commits its cursor surface after the compositor stopped showing it.
 add_subdirectory(pointer-cursor-surface-commit)
+add_subdirectory(pointer-implicit-grab)
 add_subdirectory(input-method-unstable-v2)
 add_subdirectory(virtual-keyboard-unstable-v1)
 add_subdirectory(wlr-data-control-unstable-v1)

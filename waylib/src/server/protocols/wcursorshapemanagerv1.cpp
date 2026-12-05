@@ -129,7 +129,7 @@ void WCursorShapeManagerV1::create(WServer *server)
         listeners()->add(&handle()->events.request_set_shape, this, []
                          (wlr_cursor_shape_manager_v1_request_set_shape_event *event) {
             if (auto *seat = WSeat::fromHandle(event->seat_client->seat)) {
-                seat->setCursorShape(event->seat_client, wpToWCursorShape(event->shape));
+                seat->setCursorShape(event->seat_client, event->serial, wpToWCursorShape(event->shape));
             }
         });
     }
