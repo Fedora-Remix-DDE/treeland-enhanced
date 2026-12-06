@@ -6,6 +6,7 @@
 #include "core/rootsurfacecontainer.h"
 #include "lockscreen.h"
 #include "greeter/greeterproxy.h"
+#include "greeter/usermodel.h"
 #include "session/sessionmanager.h"
 #include "interfaces/lockscreeninterface.h"
 #include "modules/dde-shell/ddeshellmanagerinterfacev1.h"
@@ -265,6 +266,15 @@ void LockScreenManager::showShutdownMenu(WaylandServer::ShutdownMenuFocus focus)
 void LockScreenManager::showSwitchUser()
 {
     if (!isLockScreenAvailable() || !m_server->isNormalOrMultitaskview()) {
+        return;
+    }
+
+    // Single-user mode has nobody to switch to and the lock screen hides its
+    // switch-user entry, so drop the request instead of locking the screen.
+    // Without DDM there is no user model; keep the existing behavior then.
+    const auto *users = m_server->userModel();
+    if (users && users->rowCount() <= 1) {
+        qCDebug(lcTlShell) << "Ignoring switch user request in single user mode";
         return;
     }
 

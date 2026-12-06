@@ -66,7 +66,11 @@ RowLayout {
     ControlActionItem {
         id: userItem
         Layout.alignment: Qt.AlignHCenter
-        visible: userList.count > 1 || WaylandServer.globalConfig.showOtherUserOption
+        // Switch-user entry: several listed users to pick from, or — on the
+        // login screen only — the manual "Other…" option. A locked single-user
+        // screen has nobody to switch to, so the entry stays hidden there.
+        visible: userList.count > 1
+                 || (WaylandServer.globalConfig.showOtherUserOption && !GreeterProxy.isLocked)
         iconName: "login_user"
 
         UserList {
