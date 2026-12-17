@@ -621,6 +621,8 @@ public:
         rendererList.push(renderer);
     }
 
+    QPointer<WBufferRenderer> softwareSceneTarget;
+
     Q_DECLARE_PUBLIC(WOutputRenderWindow)
 
     enum class InspectSceneStage {
@@ -3313,6 +3315,15 @@ void WOutputRenderWindow::scheduleFrame(WOutputViewport *output)
     int index = d->indexOfOutputHelper(output);
     Q_ASSERT(index >= 0);
     d->outputs.at(index)->scheduleFrame();
+}
+
+bool WOutputRenderWindow::switchSoftwareSceneTarget(WBufferRenderer *renderer)
+{
+    W_D(WOutputRenderWindow);
+    if (d->softwareSceneTarget == renderer)
+        return false;
+    d->softwareSceneTarget = renderer;
+    return true;
 }
 
 qreal WOutputRenderWindow::width() const

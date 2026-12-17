@@ -120,3 +120,14 @@ set_tests_properties(test_wsgdamage_visual PROPERTIES
     # exits with 77 and CTest reports the suite as skipped instead of passed.
     SKIP_RETURN_CODE 77
 )
+
+foreach(output_count RANGE 1 4)
+    set(test_name test_wsgdamage_visual_pixman_${output_count}_outputs)
+    add_test(NAME ${test_name} COMMAND test_wsgdamage_visual software_movedItemClearsOldOutput)
+    set_tests_properties(${test_name} PROPERTIES
+        ENVIRONMENT "WLR_BACKENDS=headless;WLR_HEADLESS_OUTPUTS=${output_count};WLR_RENDERER=pixman;QT_QUICK_CONTROLS_STYLE=Basic"
+        TIMEOUT 30
+        SKIP_RETURN_CODE 77
+        SKIP_REGULAR_EXPRESSION "SKIP +:.*software_movedItemClearsOldOutput"
+    )
+endforeach()

@@ -357,16 +357,15 @@ void WExtImageCaptureSourceV1Impl::handleRenderEnd()
 }
 
 void WExtImageCaptureSourceV1Impl::copy_frame(struct wlr_ext_image_capture_source_v1 *source,
-                                              wlr_ext_image_copy_capture_frame_v1 *dst_frame,
-                                              wlr_ext_image_capture_source_v1_frame_event *frame_event)
+                                               wlr_ext_image_copy_capture_frame_v1 *dst_frame,
+                                               wlr_ext_image_capture_source_v1_frame_event *)
 {
     auto *self = s_captureSourceMap.value(source);
     Q_ASSERT(self);
-    self->copy_frame(dst_frame, frame_event);
+    self->copy_frame(dst_frame);
 }
 
-void WExtImageCaptureSourceV1Impl::copy_frame(wlr_ext_image_copy_capture_frame_v1 *dst_frame,
-                                              wlr_ext_image_capture_source_v1_frame_event *frame_event)
+void WExtImageCaptureSourceV1Impl::copy_frame(wlr_ext_image_copy_capture_frame_v1 *dst_frame)
 {
     Q_ASSERT(dst_frame);
 
@@ -390,17 +389,13 @@ void WExtImageCaptureSourceV1Impl::copy_frame(wlr_ext_image_copy_capture_frame_v
         return;
     }
 
-    // The frame event's damage is the part of the destination buffer the
-    // client still needs updated: the client did not draw it, so this is the
-    // buffer age for the copy. Without an event, assume the whole buffer.
-    WDamageRegion bufferAgeDamage(true);
-    if (frame_event && frame_event->damage) {
-        const WPixmanRegion damage(frame_event->damage);
-        const QRect fullRect(QPoint(0, 0), QSize(source.width, source.height));
-        bufferAgeDamage = (WPixmanRegion(fullRect) - damage).isEmpty()
-            ? WDamageRegion(true)
-            : WDamageRegion(damage, false);
-    }
+    // wlroots merges the client's buffer damage with damage accumulated by
+    // the session. A fresh buffer may need repair even on an unchanged scene.
+    const QRect fullRect(QPoint(0, 0), QSize(buffer->width, buffer->height));
+    const WPixmanRegion damage = WPixmanRegion(&dst_frame->buffer_damage) & fullRect;
+    const WDamageRegion bufferAgeDamage = (WPixmanRegion(fullRect) - damage).isEmpty()
+        ? WDamageRegion(true)
+        : WDamageRegion(damage, false);
 
     auto *renderer = m_output->renderer();
     const bool isSoftware = wlr_renderer_is_pixman(renderer);
@@ -490,9 +485,10 @@ bool WExtImageCaptureSourceV1Impl::beginRender(wlr_ext_image_copy_capture_frame_
     m_lockedCaptureBuffer.reset(buffer);
 
     m_renderer->setDevicePixelRatio(m_renderWindow->effectiveDevicePixelRatio());
-    // The frame event says which buffer areas the client still has to update;
-    // everything else already holds the previous frame. A full-damage event
-    // means the target content cannot be trusted and is cleared instead.
+    if (!m_renderer->damageIsSettled())
+        m_renderer->settleDamage();
+    // Preserve pixels outside the damage. Clear when none of the previous
+    // contents can be used.
     const auto mode = bufferAgeDamage.isFull ? WGlobal::ColorLoadPolicy::Clear
                                              : WGlobal::ColorLoadPolicy::Preserve;
     if (!m_renderer->beginRender(buffer, mode, true)) {

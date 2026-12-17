@@ -143,6 +143,8 @@ private:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
     friend class WOutputViewport;
+    friend class WBufferRenderer;
+    bool switchSoftwareSceneTarget(WBufferRenderer *renderer);
     QList<WOutputLayer*> layers(const WOutputViewport *output) const;
     QList<WOutputLayer*> hardwareLayers(const WOutputViewport *output) const;
 

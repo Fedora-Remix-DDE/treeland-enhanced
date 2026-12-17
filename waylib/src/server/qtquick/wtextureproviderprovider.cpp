@@ -9,6 +9,7 @@
 #include "wsgtextureprovider.h"
 #include "wayliblogging.h"
 
+#include <QtEndian>
 #include <rhi/qrhi.h>
 #include <private/qsgplaintexture_p.h>
 #include <memory>
@@ -31,7 +32,7 @@ public:
 
 static void cleanupRbResult(void *rbResult)
 {
-    delete reinterpret_cast<QRhiReadbackResult*>(rbResult);
+    delete static_cast<QRhiReadbackResult *>(rbResult);
 }
 
 WTextureCapturer::WTextureCapturer(WTextureProviderProvider *provider, QObject *parent)
@@ -113,6 +114,7 @@ void WTextureCapturer::doGrabToImage()
     if (texture && texture->rhiTexture()) {
         auto *rhiTexture = texture->rhiTexture();
         qCInfo(lcWlTextureProvider) << "Perform rhi texture read back for texture" << rhiTexture;
+        rhi = rhiTexture->rhi();
         QRhiCommandBuffer *cb = nullptr;
         if (!rhi || rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess) {
             d->imgPromise.setException(std::make_exception_ptr(std::runtime_error("Cannot begin texture readback.")));
@@ -125,13 +127,25 @@ void WTextureCapturer::doGrabToImage()
         auto *updates = rhi->nextResourceUpdateBatch();
         updates->readBackTexture(QRhiReadbackDescription(rhiTexture), result.get());
         cb->resourceUpdate(updates);
-        if (rhi->endOffscreenFrame() == QRhi::FrameOpSuccess && !result->pixelSize.isEmpty()
-            && result->data.size() == qsizetype(result->pixelSize.width()) * result->pixelSize.height() * 4) {
-            auto *pixels = result.release();
-            d->imgPromise.addResult(QImage(reinterpret_cast<const uchar *>(pixels->data.constData()),
-                                           pixels->pixelSize.width(), pixels->pixelSize.height(),
-                                           QImage::Format_RGBA8888_Premultiplied,
-                                           cleanupRbResult, pixels));
+        const auto frameResult = rhi->endOffscreenFrame();
+        const auto size = result->pixelSize;
+        const qsizetype stride = qsizetype(size.width()) * 4;
+        const bool bgra = result->format == QRhiTexture::BGRA8;
+        if (frameResult == QRhi::FrameOpSuccess && !size.isEmpty()
+            && (bgra || result->format == QRhiTexture::RGBA8)
+            && result->data.size() / stride >= size.height()) {
+            // ARGB32 stores BGRA bytes on little-endian machines. Use the
+            // actual readback format, which can differ from the texture's.
+            const auto format = bgra && Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+                ? QImage::Format_ARGB32_Premultiplied : QImage::Format_RGBA8888_Premultiplied;
+            QImage image(reinterpret_cast<const uchar *>(result->data.constData()),
+                         size.width(), size.height(), stride, format, cleanupRbResult, result.get());
+            if (!image.isNull()) {
+                result.release();
+                if (bgra && Q_BYTE_ORDER == Q_BIG_ENDIAN)
+                    image.rgbSwap();
+            }
+            d->imgPromise.addResult(std::move(image));
         } else {
             d->imgPromise.setException(std::make_exception_ptr(std::runtime_error("Offscreen frame operation failed.")));
         }

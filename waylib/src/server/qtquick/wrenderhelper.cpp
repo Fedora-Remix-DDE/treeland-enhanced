@@ -1541,6 +1541,10 @@ bool WRenderHelperPrivate::shouldDeferRenderBufferCleanup() const
 
 void WRenderHelperPrivate::resetRenderBuffer(bool defer)
 {
+    // Vulkan can keep the targets alive past this helper's destruction.
+    // The remove-from-cache callbacks only belong to live entries.
+    for (const auto &data : std::as_const(buffers))
+        data->bufferListenerOwner.reset();
     if (defer && !buffers.isEmpty()) {
         retiredBuffers.append({buffers});
     }
@@ -1593,8 +1597,7 @@ void WRenderHelperPrivate::onBufferDestroy(BufferData *data)
 {
     // wlr_buffer_finish asserts the destroy/release listener lists are empty
     // right after emitting destroy; detach while handling it.
-    if (data->bufferListenerOwner)
-        data->bufferListenerOwner->removeListeners(data->bufferListenerOwner.get());
+    data->bufferListenerOwner.reset();
     for (int i = 0; i < buffers.count(); ++i) {
         auto entry = buffers[i];
         if (entry.get() == data) {
@@ -2343,8 +2346,7 @@ WRenderHelper::RenderTarget WRenderHelper::acquireRenderTarget(QQuickRenderContr
     if (!bufferData->bufferListenerOwner)
         bufferData->bufferListenerOwner = std::make_unique<WListenerOwner>();
     auto *owner = bufferData->bufferListenerOwner.get();
-    owner->listeners()->add(&buffer->events.destroy, this, [d, bufferData = bufferData.get(), owner] (void *) {
-        owner->removeListeners(owner);
+    owner->listeners()->add(&buffer->events.destroy, this, [d, bufferData = bufferData.get()] (void *) {
         d->onBufferDestroy(bufferData);
     });
 

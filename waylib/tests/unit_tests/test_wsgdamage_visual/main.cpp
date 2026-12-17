@@ -5,12 +5,14 @@
 #include "helper.h"
 #include "wbufferrenderer_p.h"
 #include "woutputviewport_p.h"
+#include "wrenderbuffernode_p.h"
 #include "wsgbatchrenderer_p.h"
 #include "private/wregionhighlightitem_p.h"
 #include "wsgviewport_p.h"
 #include "wsgdamagelog_p.h"
 #include "wpixmanregion.h"
 
+#include <algorithm>
 #include <utility>
 #include <wbufferdumper.h>
 #include <wcursor.h>
@@ -26,6 +28,8 @@
 #include <wsurface.h>
 #include <wsurfaceitem.h>
 #include <wlr_all.h>
+
+#include <private/qquickrectangle_p.h>
 
 #if QT_CONFIG(opengl)
 #include <QOpenGLContext>
@@ -43,7 +47,6 @@
 #include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQuickItem>
-#include <QQuickItemGrabResult>
 #include <QSGRendererInterface>
 #include <QScopeGuard>
 #include <QSignalSpy>
@@ -148,7 +151,7 @@ struct FrameSnap {
     bool full = false;
     WPixmanRegion region;
     QImage buffer;
-    QImage grab;
+    QImage reference;
     QList<WRegionOverlay::Entry> entries;
     qint64 nowMs = 0;
 };
@@ -157,6 +160,28 @@ QImage toArgb32(const QImage &image)
 {
     return image.convertToFormat(QImage::Format_ARGB32);
 }
+
+class UnboundedRenderItem : public QQuickItem
+{
+public:
+    explicit UnboundedRenderItem(QQuickItem *parent)
+        : QQuickItem(parent)
+    {
+        setFlag(ItemHasContents);
+    }
+
+protected:
+    QSGNode *updatePaintNode(QSGNode *old, UpdatePaintNodeData *) override
+    {
+        class Node : public QSGRenderNode {
+            // rect() has no meaning without BoundedRectRendering.
+            QRectF rect() const override { return QRectF(0, 0, 16, 16); }
+            RenderingFlags flags() const override { return NoExternalRendering; }
+            void render(const RenderState *) override { }
+        };
+        return old ? old : new Node;
+    }
+};
 
 } // namespace
 
@@ -324,8 +349,8 @@ private:
             if (!rect.isEmpty())
                 region += rect.adjusted(-kCursorPad, -kCursorPad, kCursorPad, kCursorPad);
         }
-        // grabToImage is the QML scene without the cursor sibling, so dump vs
-        // grab must ignore every slot this test parks/moves the cursor through.
+        // Ignore the positions used to park and move the cursor when
+        // comparing scene pixels.
         const QSize slot(48, 48);
         region += QRect(kCursorHome.toPoint(), slot).adjusted(-kCursorPad, -kCursorPad, kCursorPad, kCursorPad);
         region += QRect(kCursorMoved.toPoint(), slot).adjusted(-kCursorPad, -kCursorPad, kCursorPad, kCursorPad);
@@ -456,28 +481,16 @@ private:
         return captureOutput(false, false);
     }
 
-    FrameSnap captureOutput(bool grabScene, bool forceViewportRender = true)
+    FrameSnap captureOutput(bool fullReference, bool forceViewportRender = true)
     {
         FrameSnap snap;
         WBufferDumper::DumpResult result = WBufferDumper::DumpResult::InvalidBuffer;
-        wlr_buffer *pendingDump = nullptr;
-        bool gotBatchFlush = false;
-
-        const QMetaObject::Connection conn = connect(
-            m_window, &QQuickWindow::afterRendering, this, [&] {
-                auto *br = WOutputViewportPrivate::get(m_viewport)->bufferRenderer;
-                if (!br)
-                    return;
-                pendingDump = br->currentBuffer();
-                if (!pendingDump)
-                    pendingDump = br->lastBuffer();
-                if (auto *batch = dynamic_cast<WSGBatchRenderer::Renderer*>(br->renderer())) {
-                    snap.full = batch->lastRenderRegion().isFull;
-                    snap.region = batch->lastRenderRegion().region;
-                    gotBatchFlush = true;
-                }
-            },
-            Qt::DirectConnection);
+        auto *br = WOutputViewportPrivate::get(m_viewport)->bufferRenderer;
+        if (!br)
+            return snap;
+        bool rendered = false;
+        const auto conn = connect(br, &WBufferRenderer::beforeRendering, this,
+                                  [&rendered] { rendered = true; }, Qt::DirectConnection);
         if (forceViewportRender) {
             m_viewport->render(true);
         } else if (auto *output = m_viewport->output()) {
@@ -485,12 +498,11 @@ private:
         }
         disconnect(conn);
 
-        // afterRendering runs before QQuickRenderControl::endFrame(). Vulkan
-        // submits the pass there, so the dump must wait until render() returns.
-        auto *br = WOutputViewportPrivate::get(m_viewport)->bufferRenderer;
-        if (br && !gotBatchFlush) {
-            snap.full = br->lastRenderRegion().isFull;
-            snap.region = br->lastRenderRegion().region;
+        // Read this output's scene damage, excluding buffer-age repair and any
+        // stale damage left by an earlier frame when only a layer moved.
+        if (rendered) {
+            snap.full = br->lastFlushRegion().isFull;
+            snap.region = br->lastFlushRegion().region;
         }
         if (auto *hl = m_window->findChild<WRegionHighlightItem*>(QStringLiteral("damageHighlight"))) {
             if (const auto *debug = hl->overlay()) {
@@ -498,10 +510,7 @@ private:
                 snap.nowMs = debug->currentTimeMs();
             }
         }
-        wlr_buffer *buffer = br ? br->lastBuffer() : nullptr;
-        if (!buffer)
-            buffer = pendingDump;
-        if (buffer)
+        if (auto *buffer = br->lastBuffer())
             result = WBufferDumper::dumpBufferToImage(buffer, m_helper->renderer(), snap.buffer);
         snap.valid = result == WBufferDumper::DumpResult::Success && !snap.buffer.isNull();
         if (snap.valid)
@@ -519,23 +528,14 @@ private:
                            .arg(++screenDumpSeq));
         }
 
-        if (grabScene && snap.valid) {
-            // grabToImage refs the item as an effect source and would dirty
-            // this frame's flushRegion, so it runs on a follow-up frame.
+        if (fullReference && snap.valid) {
+            // Compare against a full compositor draw to the same output.
+            // Qt's grabToImage renders a different scene into a layer, which
+            // cannot exercise the compositor's backdrop and plane passes.
             const auto previous = m_window->damageVisual();
             m_window->setDamageVisual(WOutputRenderWindow::DamageVisual::Off);
-            const auto grab = m_scene->grabToImage();
-            if (!grab) {
-                qWarning("grabToImage could not be initiated");
-            } else {
-                QSignalSpy grabSpy(grab.data(), &QQuickItemGrabResult::ready);
-                m_viewport->render(true);
-                if (grabSpy.count() == 0)
-                    grabSpy.wait(5000);
-                snap.grab = toArgb32(grab->image());
-                if (snap.grab.isNull())
-                    qWarning("grabToImage did not produce an image");
-            }
+            if (forceFullFlush())
+                snap.reference = captureOutput(false).buffer;
             m_window->setDamageVisual(previous);
         }
         return snap;
@@ -672,9 +672,9 @@ private:
                               __FILE__, __LINE__);
     }
 
-    FrameSnap captureOrSkip(bool grabScene = false, bool forceViewportRender = true)
+    FrameSnap captureOrSkip(bool fullReference = false, bool forceViewportRender = true)
     {
-        FrameSnap snap = captureOutput(grabScene, forceViewportRender);
+        FrameSnap snap = captureOutput(fullReference, forceViewportRender);
         if (!snap.valid)
             QTest::qSkip("Could not dump the committed output buffer to QImage", __FILE__, __LINE__);
         return snap;
@@ -697,13 +697,6 @@ private:
         if (WRenderHelper::getGraphicsApi() == QSGRendererInterface::Software)
             return false;
         return WSGBatchRenderer::Renderer::defaultDamageMode() != WSGBatchRenderer::Renderer::DamageMode::Off;
-    }
-
-    bool vulkanSkipsMultiEffectGrab() const
-    {
-        // grabToImage of live MultiEffect (blur / drop shadow) is unreliable
-        // on Vulkan after those items move. Region checks still run.
-        return WRenderHelper::getGraphicsApi() == QSGRendererInterface::Vulkan;
     }
 
     bool expectRegionCovers(const FrameSnap &snap, const QRect &rect, const char *what)
@@ -881,24 +874,25 @@ private:
         qInfo("saved %s (%dx%d)", qPrintable(path), out.width(), out.height());
     }
 
-    bool expectOverlayMatchesGrab(const FrameSnap &snap, const char *what, bool ignoreCursor = true)
+    bool expectOverlayMatchesReference(const FrameSnap &snap, const char *what, bool ignoreCursor = true)
     {
         const QString prefix = QLatin1String(what);
         if (!QTest::qVerify(snap.valid, "snap.valid", qPrintable(prefix), __FILE__, __LINE__))
             return false;
-        if (!QTest::qVerify(!snap.grab.isNull(),
-                            "!snap.grab.isNull()",
-                            qPrintable(QStringLiteral("%1: grabToImage failed").arg(prefix)),
+        if (!QTest::qVerify(!snap.reference.isNull(),
+                            "!snap.reference.isNull()",
+                            qPrintable(QStringLiteral("%1: full reference draw failed").arg(prefix)),
                             __FILE__, __LINE__)) {
             return false;
         }
         // Highlight is a separate OutputLayer. The primary buffer must match
-        // the clean grab — same as highlight off.
-        return expectImagesMatch(snap.buffer, snap.grab, what, ignoreCursor);
+        // the clean reference with highlighting off.
+        return expectImagesMatch(snap.buffer, snap.reference, what, ignoreCursor);
     }
 
 private Q_SLOTS:
     void initTestCase();
+    void software_movedItemClearsOldOutput();
     void cleanup();
     void idle_twoCapturesMatch();
     void globalSwitch_appliesFromNextFrame();
@@ -912,6 +906,7 @@ private Q_SLOTS:
     void blur_overSample_uncoverMatchesRerender_data();
     void blur_overSample_uncoverMatchesRerender();
     void blur_content_nestedScissors_clipsGap();
+    void blurSnapshot_reusesOnlyUnchangedSample();
     void highlight_hardwareCursorMoveRegion();
     void highlight_softwareLayerCursorMoveRegion();
     void highlight_softwareInlineCursorMoveRegion();
@@ -947,6 +942,107 @@ private Q_SLOTS:
     void lockscreen_sessionChipBlur_afterHideSourceMatchesRerender();
 };
 
+void WSGDamageDebugVisualTest::software_movedItemClearsOldOutput()
+{
+    auto viewports = m_window->findChildren<WOutputViewport *>(QStringLiteral("outputViewport"));
+    const int expectedOutputs = qEnvironmentVariableIntValue("WLR_HEADLESS_OUTPUTS");
+    if (WRenderHelper::getGraphicsApi() != QSGRendererInterface::Software
+        || expectedOutputs < 1) {
+        QSKIP("Requires an explicit headless Pixman layout");
+    }
+    QCOMPARE(viewports.size(), expectedOutputs);
+
+    auto *root = m_window->contentItem();
+    const auto xInScene = [root](WOutputViewport *viewport) {
+        return viewport->mapToItem(root, QPointF()).x();
+    };
+    std::sort(viewports.begin(), viewports.end(), [&](auto *a, auto *b) { return xInScene(a) < xInScene(b); });
+    auto *first = viewports.constFirst();
+
+    // Keep this case independent of wallpaper updates, which would otherwise
+    // repaint the vacated area and hide the output's stale pixels.
+    const auto scenes = m_window->findChildren<QQuickItem *>(QStringLiteral("scene"));
+    for (auto *scene : scenes)
+        scene->setVisible(false);
+    const auto restoreScenes = qScopeGuard([&] {
+        for (auto *scene : scenes)
+            scene->setVisible(true);
+    });
+
+    const auto pixel = [&](WOutputViewport *viewport, const QPoint &position) {
+        QImage image;
+        auto *buffer = viewport->bufferRenderer()->lastBuffer();
+        if (WBufferDumper::dumpBufferToImage(buffer, m_helper->renderer(), image)
+            != WBufferDumper::DumpResult::Success || !image.rect().contains(position)) {
+            return QColor();
+        }
+        return image.pixelColor(position);
+    };
+    const QPoint sample(78, 158);
+    const QPoint movedSample(308, sample.y());
+    QList<QColor> backgrounds;
+    for (auto *viewport : viewports) {
+        viewport->bufferRenderer()->markFullDamage();
+        m_window->render(viewport, true);
+        const auto background = pixel(viewport, sample);
+        QVERIFY(background.isValid());
+        backgrounds.append(background);
+    }
+    const QColor movedBackground = pixel(first, movedSample);
+    QVERIFY(movedBackground.isValid());
+    const QColor marker(255, 0, 110);
+    QVERIFY(!backgrounds.contains(marker));
+
+    QQuickRectangle item(root);
+    item.setColor(marker);
+    item.setZ(100);
+    item.setSize(QSizeF(128, 72));
+    item.setPosition(first->mapToItem(root, QPointF(70, 150)));
+    QTRY_COMPARE(pixel(first, sample), marker);
+    if (viewports.size() == 1) {
+        for (int i = 0; i < 4; ++i) {
+            item.setPosition(first->mapToItem(root, QPointF(300, 150)));
+            QTRY_COMPARE(pixel(first, movedSample), marker);
+            QCOMPARE(pixel(first, sample), backgrounds.constFirst());
+            item.setPosition(first->mapToItem(root, QPointF(70, 150)));
+            QTRY_COMPARE(pixel(first, sample), marker);
+            QCOMPARE(pixel(first, movedSample), movedBackground);
+        }
+        return;
+    }
+
+    for (qsizetype i = 1; i < viewports.size(); ++i) {
+        auto *left = viewports.at(i - 1);
+        auto *right = viewports.at(i);
+        QVERIFY(xInScene(left) < xInScene(right));
+
+        item.setX(xInScene(right) - 32);
+        const QPoint seamSample(qRound(left->width()) - 16, sample.y());
+        QTRY_COMPARE(pixel(left, seamSample), marker);
+        QTRY_COMPARE(pixel(right, sample), marker);
+
+        // Let the normal renderer and output frame events present the move.
+        const QPoint destinationSample(160, sample.y());
+        const QRect changedPixel(right->mapToItem(root, destinationSample).toPoint(), QSize(1, 1));
+        bool presented = false;
+        bool damageCoversMove = false;
+        const auto watchCommit = connect(m_window, &WOutputRenderWindow::renderEnd, this,
+                                        [&](const QList<QPointer<WOutput>> &outputs) {
+            if (presented || !outputs.contains(right->output()) || pixel(right, destinationSample) != marker)
+                return;
+            const auto &damage = right->bufferRenderer()->lastFlushRegion();
+            damageCoversMove = damage.isFull || damage.region.intersects(changedPixel);
+            presented = true;
+        });
+        const auto disconnectOnExit = qScopeGuard([&] { disconnect(watchCommit); });
+        item.setPosition(right->mapToItem(root, QPointF(70, 150)));
+        QTRY_VERIFY(presented);
+        QVERIFY(damageCoversMove);
+        QTRY_COMPARE(pixel(left, sample), backgrounds.at(i - 1));
+        QTRY_VERIFY(pixel(left, seamSample).isValid() && pixel(left, seamSample) != marker);
+    }
+}
+
 void WSGDamageDebugVisualTest::initTestCase()
 {
     QVERIFY(m_window);
@@ -960,8 +1056,6 @@ void WSGDamageDebugVisualTest::initTestCase()
           int(WRenderHelper::getGraphicsApi()));
     if (!usesTrackedPartialDamage())
         qInfo("software/pixman: overlay and rerender checks only (no WSGDamageTracker)");
-    if (vulkanSkipsMultiEffectGrab())
-        qInfo("Vulkan: skipping MultiEffect (blur/shadow) grabToImage comparisons");
 
     m_window->setDamageVisual(WOutputRenderWindow::DamageVisual::Off);
     parkCursor();
@@ -997,9 +1091,9 @@ void WSGDamageDebugVisualTest::idle_twoCapturesMatch()
     const FrameSnap a = captureOrSkip(true);
     const FrameSnap b = captureOrSkip(true);
     QCOMPARE(regionDiffCount(a.buffer, b.buffer, a.buffer.rect(), kRgbTolerance), 0);
-    QVERIFY2(!a.grab.isNull() && !b.grab.isNull(), "idle grabToImage failed");
-    QVERIFY(expectImagesMatch(a.buffer, a.grab, "idle dump vs grab"));
-    QVERIFY(expectImagesMatch(b.buffer, b.grab, "idle dump vs grab (2)"));
+    QCOMPARE(a.buffer.pixelColor(outputRect(named("sentinel")).center()), QColor("#3366aa"));
+    QVERIFY(expectOverlayMatchesReference(a, "idle dump vs full draw"));
+    QVERIFY(expectOverlayMatchesReference(b, "idle dump vs full draw (2)"));
 }
 
 void WSGDamageDebugVisualTest::globalSwitch_appliesFromNextFrame()
@@ -1023,8 +1117,10 @@ void WSGDamageDebugVisualTest::globalSwitch_appliesFromNextFrame()
             captureOutput(false);
     });
 
-    // Disabling tears the tracker down; the very next frame is a full draw.
+    // The mode is applied on the next settle. Move scene content so the
+    // compositor has work even when the preceding output frame was idle.
     WOutputRenderWindow::setDamageTrackingEnabled(false);
+    target->setX(target->x() + 12);
     const FrameSnap off = captureOrSkip(false);
     QVERIFY2(off.full, "first frame after disabling damage tracking must be full");
 
@@ -1035,6 +1131,7 @@ void WSGDamageDebugVisualTest::globalSwitch_appliesFromNextFrame()
     // Re-enabling builds a fresh tree. That frame must be full and this output
     // must be attached to the new tracker, so the following move is partial.
     WOutputRenderWindow::setDamageTrackingEnabled(true);
+    target->setX(target->x() + 12);
     const FrameSnap on = captureOrSkip(false);
     QVERIFY2(on.full, "first frame after enabling damage tracking must be full");
 
@@ -1063,9 +1160,7 @@ void WSGDamageDebugVisualTest::highlight_moveRegionAndOverlay()
     QVERIFY(expectRegionCovers(snap, oldRect.adjusted(-pad, -pad, pad, pad), "move old"));
     QVERIFY(expectRegionCovers(snap, now.adjusted(-pad, -pad, pad, pad), "move new"));
     QVERIFY(expectRegionAvoids(snap, outputRect(named("sentinel")), "move sentinel"));
-    if (vulkanSkipsMultiEffectGrab())
-        QSKIP("Vulkan: MultiEffect (shadow) grabToImage is skipped");
-    QVERIFY(expectOverlayMatchesGrab(snap, "move overlay"));
+    QVERIFY(expectOverlayMatchesReference(snap, "move overlay"));
 }
 
 void WSGDamageDebugVisualTest::highlight_blurMoveRegionAndOverlay()
@@ -1084,9 +1179,7 @@ void WSGDamageDebugVisualTest::highlight_blurMoveRegionAndOverlay()
     QVERIFY(expectRegionCovers(snap, oldRect.adjusted(-pad, -pad, pad, pad), "blur old"));
     QVERIFY(expectRegionCovers(snap, now.adjusted(-pad, -pad, pad, pad), "blur new"));
     QVERIFY(expectRegionAvoids(snap, outputRect(named("sentinel")), "blur sentinel"));
-    if (vulkanSkipsMultiEffectGrab())
-        QSKIP("Vulkan: MultiEffect (blur) grabToImage is skipped");
-    QVERIFY(expectOverlayMatchesGrab(snap, "blur overlay"));
+    QVERIFY(expectOverlayMatchesReference(snap, "blur overlay"));
 }
 
 void WSGDamageDebugVisualTest::frosted_behindMoveMatchesRerender()
@@ -1148,7 +1241,7 @@ void WSGDamageDebugVisualTest::blur_underSample_matchesRerender()
     QVERIFY2(!frostRect.isEmpty(), "frost blitter has no output rect");
     QVERIFY(expectImagesMatch(partial.buffer, full.buffer, "blur under-sample partial vs rerender",
                               true, QRegion(frostRect)));
-    QVERIFY(expectRegionAvoids(partial, outputRect(named("sentinel")), "blur under-sample sentinel"));
+    QVERIFY(expectRegionAvoids(partial, sceneRect(named("sentinel")), "blur under-sample sentinel"));
 }
 
 void WSGDamageDebugVisualTest::blur_behindWallpaper_doesNotLeak_data()
@@ -1214,6 +1307,18 @@ void WSGDamageDebugVisualTest::blur_content_nestedScissors_clipsGap()
     QVERIFY(resetPlainScene());
     auto *frost = named("frostGlass");
     QVERIFY(frost);
+    auto *under = named("underGlass");
+    QVERIFY(under);
+    const QPointF oldPosition = under->position();
+    const QSizeF oldSize = under->size();
+    const QScopeGuard resetBackdrop([under, oldPosition, oldSize] {
+        under->setPosition(oldPosition);
+        under->setSize(oldSize);
+        under->setVisible(false);
+    });
+    under->setPosition(frost->position());
+    under->setSize(frost->size());
+    under->setVisible(true);
     frost->setVisible(true);
     for (int i = 0; i < 4; ++i)
         QVERIFY(captureOutput(false).valid);
@@ -1233,7 +1338,12 @@ void WSGDamageDebugVisualTest::blur_content_nestedScissors_clipsGap()
     QVERIFY(!rectA.isEmpty() && !rectB.isEmpty() && !rectA.intersects(rectB));
     const FrameSnap baseline = captureOrSkip(false);
     QVERIFY(baseline.valid);
-    batch->setNestedScissors({ rectA, rectB });
+    const auto nativeScissor = [&](QRect rect) {
+        if (batch->projectionMatrixWithNativeNDC(0)(1, 1) < 0)
+            rect.moveTop(baseline.buffer.height() - rect.y() - rect.height());
+        return rect;
+    };
+    batch->setNestedScissors({ nativeScissor(rectA), nativeScissor(rectB) });
     const QScopeGuard clearScissors([batch] {
         batch->setNestedScissors({ });
     });
@@ -1245,7 +1355,8 @@ void WSGDamageDebugVisualTest::blur_content_nestedScissors_clipsGap()
         return snap.buffer.pixel(pos) & 0x00ffffff;
     };
     const QRgb clear = rgbAt(QPoint(2, 2));
-    QVERIFY2(clear != (baseline.buffer.pixel(2, 2) & 0x00ffffff),
+    const QPoint outside = outputRect(named("sentinel")).center();
+    QVERIFY2(rgbAt(outside) == clear && clear != (baseline.buffer.pixel(outside) & 0x00ffffff),
              "draw escaped the combined nested scissors");
     QVERIFY2(rgbAt(frostRect.center()) == clear,
              "blur content leaked into the gap between damage scissors");
@@ -1297,6 +1408,97 @@ void WSGDamageDebugVisualTest::blur_overSample_uncoverMatchesRerender()
                               "blur must not keep the front rect", true, QRegion(frostRect)));
 }
 
+void WSGDamageDebugVisualTest::blurSnapshot_reusesOnlyUnchangedSample()
+{
+    if (!usesTrackedPartialDamage())
+        QSKIP("snapshot reuse requires partial GPU redraws");
+
+    QVERIFY(resetPlainScene());
+    auto *frost = named("frostGlass");
+    auto *under = named("underGlass");
+    auto *over = named("overGlass");
+    QVERIFY(frost && under && over);
+    under->setVisible(true);
+    frost->setVisible(true);
+    over->setVisible(true);
+    QVERIFY(forceFullFlush());
+    const FrameSnap initial = captureOutput(false);
+    QVERIFY(initial.valid);
+
+    WRenderBufferNode *blitter = nullptr;
+    for (auto *node : WRenderBufferNode::liveNodes()) {
+        if (node->debugItem() == frost) {
+            blitter = node;
+            break;
+        }
+    }
+    QVERIFY(blitter);
+    QVERIFY(blitter->copyInfo().valid);
+    QVERIFY(!blitter->copyInfo().copyRect.isEmpty());
+    QVERIFY(!blitter->copyInfo().reusedSnapshot);
+
+    over->setX(over->x() + 8);
+    const FrameSnap foreground = captureOutput(false);
+    QVERIFY(foreground.valid);
+    QVERIFY(blitter->copyInfo().reusedSnapshot);
+    QVERIFY(blitter->copyInfo().copyRect.isEmpty());
+    QVERIFY(forceFullFlush());
+    const FrameSnap freshForeground = captureOutput(false);
+    QVERIFY(freshForeground.valid);
+    QVERIFY(expectImagesMatch(foreground.buffer, freshForeground.buffer, "cached backdrop"));
+
+    under->setProperty("color", QColor("#00e800"));
+    const FrameSnap background = captureOutput(false);
+    QVERIFY(background.valid);
+    QVERIFY(!blitter->copyInfo().reusedSnapshot);
+    QVERIFY(regionDiffCount(foreground.buffer, background.buffer, outputRect(frost), kRgbTolerance) > 0);
+    QVERIFY(forceFullFlush());
+    const FrameSnap freshBackground = captureOutput(false);
+    QVERIFY(freshBackground.valid);
+    QVERIFY(expectImagesMatch(background.buffer, freshBackground.buffer, "updated backdrop"));
+
+    {
+        UnboundedRenderItem uncertain(m_scene);
+        uncertain.setSize(m_scene->size());
+        QVERIFY(captureOutput(false).valid);
+        over->setY(over->y() + 8);
+        const FrameSnap uncertainFrame = captureOutput(false);
+        QVERIFY(uncertainFrame.valid);
+        QVERIFY(!blitter->copyInfo().reusedSnapshot);
+        QVERIFY(forceFullFlush());
+        const FrameSnap fresh = captureOutput(false);
+        QVERIFY(fresh.valid);
+        QVERIFY(expectImagesMatch(uncertainFrame.buffer, fresh.buffer, "unbounded node backdrop"));
+    }
+
+    // Simulate an output invalidation during a frame with foreground damage.
+    connect(m_window, &QQuickWindow::afterRendering, m_window,
+            &WOutputRenderWindow::invalidateOutputContents, Qt::SingleShotConnection);
+    over->setY(over->y() + 8);
+    captureOutput(false);
+    QVERIFY(m_window->frameRenderingFailed());
+    const FrameSnap recovered = captureOutput(false);
+    QVERIFY(recovered.valid);
+    QVERIFY(recovered.full);
+    QVERIFY(!blitter->copyInfo().reusedSnapshot);
+    QVERIFY(forceFullFlush());
+    const FrameSnap freshRecovered = captureOutput(false);
+    QVERIFY(freshRecovered.valid);
+    QVERIFY(expectImagesMatch(recovered.buffer, freshRecovered.buffer, "repaint after invalidation"));
+
+    // Settle the new output mapping and move the sample to a fractional
+    // pixel origin, which requires resampling instead of a rectangular copy.
+    QVERIFY(applyViewportTransform(0, 1.0, WOutput::Normal, 1.25f));
+    frost->setX(frost->x() + 0.37);
+    const FrameSnap scaled = captureOutput(false);
+    QVERIFY(scaled.valid);
+    QVERIFY(!blitter->copyInfo().reusedSnapshot);
+    QVERIFY(forceFullFlush());
+    const FrameSnap freshScaled = captureOutput(false);
+    QVERIFY(freshScaled.valid);
+    QVERIFY(expectImagesMatch(scaled.buffer, freshScaled.buffer, "rescaled backdrop"));
+}
+
 void WSGDamageDebugVisualTest::highlight_hardwareCursorMoveRegion()
 {
     QVERIFY(resetPlainScene());
@@ -1321,9 +1523,7 @@ void WSGDamageDebugVisualTest::highlight_hardwareCursorMoveRegion()
              qPrintable(QStringLiteral("hardware cursor simulation lost after move: %1").arg(cursorPathDebug())));
     QVERIFY(expectRegionNotFullscreen(snap, "hardware cursor move"));
     QVERIFY(expectRegionAvoids(snap, outputRect(named("sentinel")), "hardware cursor sentinel"));
-    if (vulkanSkipsMultiEffectGrab())
-        QSKIP("Vulkan: MultiEffect grabToImage is skipped");
-    QVERIFY(expectOverlayMatchesGrab(snap, "hardware cursor overlay", false));
+    QVERIFY(expectOverlayMatchesReference(snap, "hardware cursor overlay", false));
 
     cursor->setPosition(kCursorHome);
     QVERIFY(captureOutput(false).valid);
@@ -1353,8 +1553,6 @@ void WSGDamageDebugVisualTest::highlight_softwareLayerCursorMoveRegion()
              qPrintable(QStringLiteral("software cursor layer dropped after move: %1").arg(cursorPathDebug())));
     QVERIFY(expectRegionNotFullscreen(snap, "software layer cursor move"));
     QVERIFY(expectRegionAvoids(snap, outputRect(named("sentinel")), "software layer cursor sentinel"));
-    // The cursor is a separate OutputLayer, so grabToImage(m_scene) and the
-    // primary output dump do not share overlay pixels the way inline items do.
 
     cursor->setPosition(kCursorHome);
     QVERIFY(captureOutput(false).valid);
@@ -1389,9 +1587,7 @@ void WSGDamageDebugVisualTest::highlight_softwareInlineCursorMoveRegion()
     QVERIFY(expectRegionCovers(snap, now, "inline software cursor new"));
     QVERIFY(expectRegionAvoids(snap, outputRect(named("sentinel")), "inline software cursor sentinel"));
     QVERIFY(expectRegionNotFullscreen(snap, "inline software cursor move"));
-    if (vulkanSkipsMultiEffectGrab())
-        QSKIP("Vulkan: MultiEffect grabToImage is skipped");
-    QVERIFY(expectOverlayMatchesGrab(snap, "inline software cursor overlay"));
+    QVERIFY(expectOverlayMatchesReference(snap, "inline software cursor overlay"));
 
     cursor->setPosition(kCursorHome);
     QVERIFY(captureOutput(false).valid);
@@ -1399,8 +1595,6 @@ void WSGDamageDebugVisualTest::highlight_softwareInlineCursorMoveRegion()
 
 void WSGDamageDebugVisualTest::highlight_fadeFramesMatchPainter()
 {
-    if (vulkanSkipsMultiEffectGrab())
-        QSKIP("Vulkan: MultiEffect (shadow) grabToImage is skipped");
     QVERIFY(resetPlainScene());
     auto *target = named("target");
     m_window->setDamageVisual(WOutputRenderWindow::DamageVisual::Highlight);
@@ -1410,7 +1604,7 @@ void WSGDamageDebugVisualTest::highlight_fadeFramesMatchPainter()
     for (int i = 0; i < 5; ++i) {
         QTest::qWait(40);
         const FrameSnap snap = captureOrSkip(true);
-        QVERIFY(expectOverlayMatchesGrab(snap, "fade frame"));
+        QVERIFY(expectOverlayMatchesReference(snap, "fade frame"));
     }
 
     QTest::qWait(WOutputRenderWindow::damageHighlightFadeMs());
@@ -1418,8 +1612,7 @@ void WSGDamageDebugVisualTest::highlight_fadeFramesMatchPainter()
     for (int i = 0; i < 3; ++i)
         QVERIFY(captureOutput(false).valid);
     const FrameSnap faded = captureOrSkip(true);
-    QVERIFY2(!faded.grab.isNull(), "fade grabToImage failed");
-    QVERIFY(expectImagesMatch(faded.buffer, faded.grab, "fade left overlay residue"));
+    QVERIFY(expectOverlayMatchesReference(faded, "fade left overlay residue"));
 }
 
 void WSGDamageDebugVisualTest::highlight_settingsApplyFromWindow()
@@ -1481,15 +1674,10 @@ void WSGDamageDebugVisualTest::highlight_idleCompositorErasesOverlay()
         QVERIFY2(idle.valid, "compositor idle frame could not dump the output buffer");
     }
     idle = captureOrSkip(true, false);
-    QVERIFY2(!idle.grab.isNull(), "idle compositor grabToImage failed");
-
-    if (vulkanSkipsMultiEffectGrab())
-        QSKIP("Vulkan: MultiEffect grabToImage is skipped");
-
-    FrameSnap paintedWithGrab = painted;
-    paintedWithGrab.grab = idle.grab;
-    QVERIFY(expectOverlayMatchesGrab(paintedWithGrab, "overlay before idle compositor"));
-    QVERIFY(expectImagesMatch(idle.buffer, idle.grab, "idle compositor left overlay residue"));
+    FrameSnap highlighted = painted;
+    highlighted.reference = idle.reference;
+    QVERIFY(expectOverlayMatchesReference(highlighted, "overlay before idle compositor"));
+    QVERIFY(expectOverlayMatchesReference(idle, "idle compositor left overlay residue"));
 
     m_window->setDamageVisual(WOutputRenderWindow::DamageVisual::Off);
 }
@@ -1508,8 +1696,6 @@ void WSGDamageDebugVisualTest::highlight_popupOpenRegion()
     QVERIFY(expectRegionCovers(snap, sceneRect(panel), "popup open"));
     QVERIFY(expectRegionAvoids(snap, sceneRect(named("sentinel")), "popup open sentinel"));
     QVERIFY(expectRegionNotFullscreen(snap, "popup open"));
-    // grabToImage(m_scene) does not include QQuickOverlay, so dump vs grab
-    // cannot verify the popup pixels. Region checks above are the contract.
 }
 
 void WSGDamageDebugVisualTest::highlight_popupCloseRegion()
@@ -1530,9 +1716,7 @@ void WSGDamageDebugVisualTest::highlight_popupCloseRegion()
     QVERIFY(expectRegionCovers(snap, oldRect, "popup close"));
     QVERIFY(expectRegionAvoids(snap, sceneRect(named("sentinel")), "popup close sentinel"));
     QVERIFY(expectRegionNotFullscreen(snap, "popup close"));
-    if (vulkanSkipsMultiEffectGrab())
-        QSKIP("Vulkan: MultiEffect grabToImage is skipped");
-    QVERIFY(expectOverlayMatchesGrab(snap, "popup close overlay"));
+    QVERIFY(expectOverlayMatchesReference(snap, "popup close overlay"));
 }
 
 void WSGDamageDebugVisualTest::node_add_damagesNewBounds()
@@ -1768,9 +1952,7 @@ void WSGDamageDebugVisualTest::nonCommittedRender_commitsFullNext()
 
     auto *target = named("target");
     QVERIFY(target);
-    const QRect oldRect = sceneRect(target);
     target->setX(target->x() + 32);
-    const QRect newRect = sceneRect(target);
 
     m_window->render(m_viewport, false);
 
@@ -1790,12 +1972,9 @@ void WSGDamageDebugVisualTest::nonCommittedRender_commitsFullNext()
     QVERIFY(committed.valid);
     QVERIFY2(commitJobRan, "the next render did not commit the pending buffer");
     QVERIFY2(commitWasFull, "the commit after a non-committed render must be full");
-    QVERIFY(expectRegionCovers(committed, oldRect.adjusted(-shadowPad(), -shadowPad(),
-                                                           shadowPad(), shadowPad()),
-                               "damage after non-committed render old bounds"));
-    QVERIFY(expectRegionCovers(committed, newRect.adjusted(-shadowPad(), -shadowPad(),
-                                                           shadowPad(), shadowPad()),
-                               "damage after non-committed render new bounds"));
+    QVERIFY(forceFullFlush());
+    const auto full = captureOrSkip();
+    QVERIFY(expectImagesMatch(committed.buffer, full.buffer, "uncommitted draw then commit"));
 }
 
 void WSGDamageDebugVisualTest::client_commitDamageRegion()

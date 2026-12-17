@@ -116,6 +116,7 @@ public:
         QMargins expansion;
         QRect sampleRect;         // item rect + expansion, in target pixels
         QVector<QRect> scissors;  // the pass's scissor rects, empty = full pass
+        bool reusedSnapshot = false;
         bool hasContent = false;  // the effect content node existed
         bool valid = false;       // at least one render happened
     };

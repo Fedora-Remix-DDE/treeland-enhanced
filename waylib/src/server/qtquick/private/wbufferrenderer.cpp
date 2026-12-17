@@ -460,7 +460,10 @@ bool WBufferRenderer::beginRender(wlr_buffer *target, WGlobal::ColorLoadPolicy m
     const bool vulkan = wd->rhi && wd->rhi->backend() == QRhi::Vulkan;
     const bool backdrop = vulkan && d->batchRenderer && d->batchRenderer->hasBackdropNodes();
     const bool depthStencil = !vulkan || !d->batchRenderer || d->batchRenderer->needsDepthStencil();
-    auto rt = d->renderHelper->acquireRenderTarget(wd->renderControl, target, mode,
+    const bool fullDraw = wd->rhi && (!d->batchRenderer
+        || d->batchRenderer->damageMode() != WSGBatchRenderer::Renderer::DamageMode::Full);
+    const auto load = fullDraw ? WGlobal::ColorLoadPolicy::Clear : mode;
+    auto rt = d->renderHelper->acquireRenderTarget(wd->renderControl, target, load,
                                                    backdrop, depthStencil, retainTargetBuffer);
     if (rt.isNull())
         return false;
@@ -560,33 +563,27 @@ bool WBufferRenderer::render(const WDamageRegion &bufferAgeDamage)
     const auto viewportRect = scaleToRect(viewport->targetRect(), d->devicePixelRatio);
 
     auto softwareRenderer = dynamic_cast<QSGSoftwareRenderer*>(d->renderer);
+    QRect logicalBufferRect;
+    bool repaintSoftwareTarget = false;
     { // before render
         if (softwareRenderer) {
-            // Qt's software renderer clears only its dirty region through the
-            // background node. Non-root sources (for example cursor layers)
-            // may be translucent over a preserved target, so keep that clear
-            // enabled even when colorPreserved is set; otherwise old pixels
-            // such as a previous cursor shape remain underneath new content.
-            // The root scene is expected to have opaque content covering it,
-            // so it can follow colorPreserved and skip the clear when the
-            // swapchain preserves its contents.
-            const bool clearColor = !d->isRootItem(d->source)
-                || !d->state.renderTarget.colorPreserved();
+            logicalBufferRect =
+                QRectF(QPointF(), QSizeF(bufferRect.size()) / d->devicePixelRatio).toAlignedRect();
+            // Preserving the target only keeps pixels outside the damage.
+            // Qt clears uncovered damage through its background node,
+            // including on a root without opaque wallpaper.
 #if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
-            softwareRenderer->setClearColorEnabled(clearColor);
+            softwareRenderer->setClearColorEnabled(true);
 #else
             auto bn = softwareRenderer->renderableNode(W_PRIVATE_MEMBER(*softwareRenderer, QSGAbsSoftRenderer_m_background_tag{}));
             if (bn) {
-                W_PRIVATE_MEMBER(*bn, QSGSoftRenderableNode_m_opacity_tag{}) = clearColor ? 1 : 0;
+                W_PRIVATE_MEMBER(*bn, QSGSoftRenderableNode_m_opacity_tag{}) = 1;
             }
 #endif
-            if (viewport->isFull())
-                softwareRenderer->markDirty();
             // For software renderer, update the dirty parts relative to the last paint device.
-            if (!bufferAge.isEmpty()) {
-                W_PRIVATE_MEMBER(*softwareRenderer, QSGAbsSoftRenderer_m_dirtyRegion_tag{}) += bufferAge.toQRegion();
-                bufferAge.clear();
-            }
+            auto &dirtyRegion =
+                W_PRIVATE_MEMBER(*softwareRenderer, QSGAbsSoftRenderer_m_dirtyRegion_tag{});
+            dirtyRegion += bufferAge.toQRegion();
 
             // Because QSGSoftwareRenderer does not support hardware viewportRect, simulate
             // it by pre-baking the logical scene-to-output mapping into worldTransform (dp).
@@ -598,6 +595,9 @@ bool WBufferRenderer::render(const WDamageRegion &bufferAgeDamage)
             // QSGSoftwareRenderer cannot take this viewport matrix directly.
             // Apply it to the root node or bake it into a separate source.
             if (d->isRootItem(d->source)) {
+                // The shared root renderer's paint history is only valid
+                // for the viewport that last painted it.
+                repaintSoftwareTarget = outputRenderWindow()->switchSoftwareSceneTarget(this);
                 auto rootTransform = QQuickItemPrivate::get(wd->contentItem)->itemNode();
                 if (rootTransform->matrix() != d->state.worldTransform) {
                     // All outputs share this root node, so switching to another
@@ -611,12 +611,16 @@ bool WBufferRenderer::render(const WDamageRegion &bufferAgeDamage)
                 }
             } else {
                 auto t = d->state.worldTransform.toTransform();
-                if (t.type() > QTransform::TxTranslate) {
-                    (image->operator QImage &()).fill(d->renderer->clearColor());
-                    softwareRenderer->markDirty();
-                }
+                repaintSoftwareTarget = t.type() > QTransform::TxTranslate;
 
                 applyTransform(softwareRenderer, t);
+            }
+
+            repaintSoftwareTarget |= viewport->isFull() || bufferAgeDamage.isFull
+                || !d->state.renderTarget.colorPreserved();
+            if (repaintSoftwareTarget) {
+                (image->operator QImage &()).fill(d->renderer->clearColor());
+                dirtyRegion = logicalBufferRect;
             }
         } else {
             d->state.worldTransform.optimize();
@@ -757,19 +761,18 @@ bool WBufferRenderer::render(const WDamageRegion &bufferAgeDamage)
                 d->lastFlushRegion.isFull = true;
             }
         } else {
-            d->lastFlushRegion.region = WPixmanRegion::fromQRegion(softwareRenderer->flushRegion());
-            d->lastRenderRegion.region = WPixmanRegion::fromQRegion(softwareRenderer->flushRegion());
-            const QSize logicalSize(
-                qMax(1, qRound(d->state.target->width / qMax(qreal(1), d->devicePixelRatio))),
-                qMax(1, qRound(d->state.target->height / qMax(qreal(1), d->devicePixelRatio))));
-            const bool isFull = (!d->lastFlushRegion.region.isEmpty()
-                    && (WPixmanRegion(QRect(QPoint(0, 0), logicalSize))
-                            - d->lastFlushRegion.region).isEmpty());
-            if (isFull) {
-                d->lastFlushRegion.isFull = true;
-                d->lastRenderRegion.isFull = true;
-            }
-            bufferAge = WPixmanRegion::fromQRegion(softwareRenderer->flushRegion());
+            // Clip unbounded Qt render nodes to the logical paint device.
+            bufferAge = WPixmanRegion::fromQRegion(
+                softwareRenderer->flushRegion().intersected(logicalBufferRect));
+            // The output commit projects scene damage to the buffer. Undo
+            // the paint device's mapping before handing the flush back.
+            bool invertible = false;
+            const auto targetToScene = d->state.worldTransform.inverted(&invertible);
+            const bool isFull = repaintSoftwareTarget || !invertible
+                || (WPixmanRegion(logicalBufferRect) - bufferAge).isEmpty();
+            d->lastFlushRegion = isFull ? WDamageRegion(true)
+                                      : WDamageRegion(bufferAge.mappedOuter(targetToScene));
+            d->lastRenderRegion = d->lastFlushRegion;
             auto currentImage = getImageFrom(d->state.renderTarget.rt());
             Q_ASSERT(currentImage && currentImage == softwareRenderer->renderTarget().paintDevice);
             const auto scaleTF = QTransform::fromScale(d->devicePixelRatio, d->devicePixelRatio);

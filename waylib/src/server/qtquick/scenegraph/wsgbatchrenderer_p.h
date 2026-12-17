@@ -59,15 +59,7 @@ namespace WSGBatchRenderer
 {
 #define QSG_RENDERER_COORD_LIMIT 1000000.0f
 
-inline quint8 wsgNodeMutabilityGroup(const QSGNode *node)
-{
-    // Qt 6.12 declares QSGNodePrivate::mutabilityGroup() but only marks the
-    // class Q_AUTOTEST_EXPORT, so the symbol is missing from release builds.
-    // The vendored renderer follows Qt 6.11 invalidation rules, so keep the
-    // group neutral instead of linking against a private Qt symbol.
-    Q_UNUSED(node);
-    return 0;
-}
+quint8 wsgNodeMutabilityGroup(const QSGNode *node);
 
 struct Vec;
 struct Rect;
@@ -839,6 +831,7 @@ public:
         bool operator==(const BackdropRevision &) const = default;
     };
     BackdropRevision backdropRevision(const QSGRenderNode *node, const QRect &sampleScissor) const;
+    bool isBackdropRenderNode(const QSGRenderNode *node) const;
 
     WSGDamageTracker *damageTracker() const;
     void setDamage(WDamageRegion flush, WDamageRegion renderRegion,
@@ -1112,12 +1105,13 @@ private:
         QRhiBuffer *ubuf = nullptr;
         QRhiBuffer *vbuf = nullptr;
         QRhiShaderResourceBindings *srb = nullptr;
-        const QRhiRenderPassDescriptor *rpDesc = nullptr;
+        QList<quint32> rpDescFormat;
         QShader vs;
         QShader fs;
         inline void reset();
     } m_damageClear;
     bool m_renderSucceeded = true;
+    bool prepareDamageClear();
     void renderDamageClear(QRhiCommandBuffer *cb);
 
     inline int mergedIndexElemSize() const;
@@ -1197,7 +1191,7 @@ void Renderer::DamageClearData::reset()
     vbuf = nullptr;
     delete srb;
     srb = nullptr;
-    rpDesc = nullptr;
+    rpDescFormat.clear();
     vs = QShader();
     fs = QShader();
 }
