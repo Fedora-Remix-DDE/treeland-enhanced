@@ -822,6 +822,9 @@ struct Q_DECL_HIDDEN BufferData {
     QRhi *vulkanBackdropRhi = nullptr;
     bool vulkanBackdropUnavailableLogged = false;
     bool colorPreserved = false;
+    // Bound to the lifetime of this import, not a recycled wlr_buffer address
+    // or a QRhi frame slot. The owning WBufferRenderer has a single history.
+    quint64 contentVersion = 0;
 
     static inline void cleanupWindowRenderTarget(QQuickWindowRenderTarget &target) {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
@@ -1002,6 +1005,18 @@ bool WRenderHelper::RenderTarget::colorPreserved() const
         return false;
     auto data = d->data.lock();
     return data ? data->colorPreserved : false;
+}
+
+quint64 WRenderHelper::RenderTarget::takeContentVersion()
+{
+    auto data = d->data.lock();
+    return data ? std::exchange(data->contentVersion, 0) : 0;
+}
+
+void WRenderHelper::RenderTarget::setContentVersion(quint64 version)
+{
+    if (auto data = d->data.lock())
+        data->contentVersion = version;
 }
 
 static constexpr WGlobal::ColorLoadPolicy resolveColorLoadPolicy(

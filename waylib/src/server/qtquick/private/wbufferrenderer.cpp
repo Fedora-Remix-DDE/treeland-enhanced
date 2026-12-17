@@ -4,7 +4,8 @@
 #include <wscopedvalue.h>
 #include <wpointer.h>
 #include "wbufferrenderer_p.h"
-#include "wsgdamage_p.h"
+#include "wsgdamageframe_p.h"
+#include <QScopedValueRollback>
 #include "wayliblogging.h"
 #include "wrenderhelper.h"
 #include "wrenderbufferblitter.h"
@@ -167,6 +168,7 @@ void WBufferRenderer::retireSwapchain(wlr_swapchain *swapchain, bool defer)
 {
     if (!swapchain)
         return;
+    invalidateDamage();
 
     if (!defer) {
         wlr_swapchain_destroy(swapchain);
@@ -256,6 +258,7 @@ void WBufferRenderer::setSourceList(QList<QQuickItem*> sources, bool hideSource)
     if (common == sources.size() && common == m_sourceList.size())
         return;
 
+    invalidateDamage();
     while (m_sourceList.size() > common) {
         destroySource(m_sourceList.size() - 1);
         m_sourceList.removeLast();
@@ -447,6 +450,7 @@ bool WBufferRenderer::mirrorReady() const
 
 void WBufferRenderer::invalidateOutput()
 {
+    invalidateDamage();
     m_outputShadow = nullptr;
     m_lastBuffer = nullptr;
     if (m_textureProvider)
@@ -455,6 +459,16 @@ void WBufferRenderer::invalidateOutput()
         m_outputProvider->setBuffer(nullptr);
     if (m_mirrorProvider)
         m_mirrorProvider->reset();
+}
+
+void WBufferRenderer::addOutputDamage(const QRegion &damage)
+{
+    if (!m_damageTarget)
+        return; // First use is already full.
+    auto &pending = m_damageTarget->backendDamage;
+    pending += damage;
+    if (pending.rectCount() > WSGBatchRenderer::DamageHistory::MaxRects)
+        pending = pending.boundingRect();
 }
 
 WSGTextureProvider *WBufferRenderer::wTextureProvider() const
@@ -643,6 +657,8 @@ wlr_buffer *WBufferRenderer::beginRender(const QSize &pixelSize, qreal devicePix
     }
 
     // TODO: Support scanout buffer of wlr_surface(from WSurfaceItem)
+    if (flags.testFlag(TrackDamage) && WSGBatchRenderer::failDamageStage("acquire"))
+        return nullptr;
     auto buffer = wlr_swapchain_acquire(m_swapchain.get());
     if (!buffer)
         return nullptr;
@@ -650,6 +666,7 @@ wlr_buffer *WBufferRenderer::beginRender(const QSize &pixelSize, qreal devicePix
     if (!beginRenderImpl(buffer, pixelSize, devicePixelRatio, flags, mode))
         return nullptr;
 
+    state.hasAlpha = format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_XBGR8888;
     return buffer;
 }
 
@@ -724,9 +741,15 @@ bool WBufferRenderer::beginRenderImpl(wlr_buffer *buffer, const QSize &pixelSize
     const bool vulkanBackdropActive = requestVulkanBackdrop
         && !vulkanBackdropResumeRenderTarget.isNull();
 
-    WPixmanRegion damage;
-    wlr_damage_ring_rotate_buffer(m_damageRing.get(), buffer, damage);
-    state.dirty = WTools::fromPixmanRegion(damage);
+    state.priorVersion = rt.takeContentVersion();
+    state.candidate = 0;
+    state.commitDamage = {};
+    if (!wd->rhi || !flags.testFlag(TrackDamage)) {
+        WPixmanRegion damage;
+        wlr_damage_ring_rotate_buffer(m_damageRing.get(), buffer, damage);
+        state.dirty = WTools::fromPixmanRegion(damage);
+        invalidateDamage();
+    }
 
     auto rtValue = rt.rt();
     auto rtd = QQuickRenderTargetPrivate::get(&rtValue);
@@ -965,6 +988,8 @@ bool WBufferRenderer::render(int sourceIndex, const QMatrix4x4 &renderMatrix,
         }
     }
 
+    if (state.flags.testFlag(TrackDamage) && WSGBatchRenderer::failDamageStage("prepare"))
+        return false;
     QVector<wlr_texture *> preparedTextures;
     WOutputRenderWindow *outputWindow = nullptr;
     constexpr const char *samplingPurpose = "qt-render-pass-texture";
@@ -1008,17 +1033,46 @@ bool WBufferRenderer::render(int sourceIndex, const QMatrix4x4 &renderMatrix,
         }
     }
 
+    std::optional<WSGBatchRenderer::DamageFrame> damageFrame;
+    if (state.flags.testFlag(TrackDamage) && state.batchRenderer && sourceIndex == 0
+        && !preserveColorContents && m_sourceList.size() == 1
+        && state.colorLoadPolicy == WGlobal::ColorLoadPolicy::DontCare) {
+        if (!m_damageTarget)
+            m_damageTarget = std::make_unique<WSGBatchRenderer::DamageTarget>();
+        if (m_output)
+            m_damageTarget->output = m_output->name();
+        damageFrame.emplace(*m_damageTarget, pixels, state.worldTransform,
+                            state.activeSgRenderTarget, state.preserveSgRenderTarget,
+                            state.priorVersion, state.hasAlpha);
+    } else {
+        if (state.flags.testFlag(TrackDamage))
+            qCDebug(lcWlBufferRenderer) << "Damage unsupported renderer" << renderer << sourceIndex;
+        invalidateDamage();
+    }
+
+    bool passValid = true;
     {
         WVulkanTrace::ScopedWork qtDrawWork(isVulkanRhi && WVulkanTrace::enabled()
                                                 ? renderWindow()
                                                 : nullptr,
                                             WVulkanTrace::Work::QtDraw);
+        auto *batch = state.batchRenderer;
+        auto *previous = batch ? batch->setDamageFrame(damageFrame ? &*damageFrame : nullptr) : nullptr;
         state.context->renderNextFrame(renderer);
+        if (batch) {
+            passValid = batch->passStatus().valid;
+            batch->setDamageFrame(previous);
+        }
     }
 
     { // after render
         if (!softwareRenderer) {
-            wlr_damage_ring_add_whole(m_damageRing.get());
+            if (damageFrame && damageFrame->valid) {
+                state.candidate = m_damageTarget->history.version();
+                state.commitDamage = damageFrame->pending;
+            } else {
+                wlr_damage_ring_add_whole(m_damageRing.get());
+            }
             // ###: maybe Qt bug? Before executing QRhi::endOffscreenFrame, we may
             // use the same QSGRenderer for multiple drawings. This can lead to
             // rendering the same content for different QSGRhiRenderTarget instances
@@ -1090,13 +1144,21 @@ bool WBufferRenderer::render(int sourceIndex, const QMatrix4x4 &renderMatrix,
     if (isVulkanRhi)
         WVulkanTrace::endPass(outputWindow, true);
 
-    if (state.batchRenderer && !state.batchRenderer->passStatus().valid)
+    if (damageFrame && WSGBatchRenderer::failDamageStage("release"))
         return false;
 
+    if (!passValid) {
+        invalidateDamage();
+        return false;
+    }
     // Output images are published once after plane assignment. Only an
     // actual shadow pass needs to import the uncomposited base separately.
     if (!isVulkanRhi && shouldCacheBuffer() && !isOutputRenderer())
         wTextureProvider()->setBuffer(state.buffer.get());
+    if (damageFrame && m_mirrorSource)
+        state.mirrorDamage = damageFrame->scene;
+    if (damageFrame && (damageFrame->expected || damageFrame->overlayEnabled()))
+        state.verification = std::make_unique<WSGBatchRenderer::DamageFrame>(std::move(*damageFrame));
 
     return true;
 }
@@ -1104,16 +1166,21 @@ bool WBufferRenderer::render(int sourceIndex, const QMatrix4x4 &renderMatrix,
 void WBufferRenderer::publishOutput(WBufferRenderer *final)
 {
     // Called once, after the last software layer and before recording a
-    // dependent output.
+    // dependent output. Only a tracked, single-pass base has a local delta.
     if (!final->currentBuffer())
         return;
+    using WSGBatchRenderer::MirrorUpdate;
+    const auto *scene = final == this && state.candidate ? &state.mirrorDamage : nullptr;
     if (isPrimaryOutputRendererForVulkan()) {
         if (!m_mirrorSource)
             return;
         Q_ASSERT(final == this);
         if (!m_mirrorProvider)
             m_mirrorProvider = std::make_unique<VulkanMirrorProvider>();
-        if (!m_mirrorProvider->publish(state.activeSgRenderTarget.cb, currentRenderTarget())) {
+        const MirrorUpdate update{m_mirrorProvider.get(), scene};
+        QScopedValueRollback<const MirrorUpdate *> scope(MirrorUpdate::current, &update);
+        if (WSGBatchRenderer::failDamageStage("snapshot")
+            || !m_mirrorProvider->publish(state.activeSgRenderTarget.cb, currentRenderTarget())) {
             m_mirrorProvider->reset();
             qCWarning(lcWlBufferRenderer) << "Unable to snapshot Vulkan mirror source" << m_output;
         }
@@ -1123,6 +1190,8 @@ void WBufferRenderer::publishOutput(WBufferRenderer *final)
     if (!m_mirrorSource && !shouldCacheBuffer())
         return;
     if (auto *provider = ensureProvider(m_outputProvider)) {
+        const MirrorUpdate update{provider, scene};
+        QScopedValueRollback<const MirrorUpdate *> scope(MirrorUpdate::current, m_mirrorSource ? &update : nullptr);
         provider->setBuffer(final->currentBuffer());
     }
 }
@@ -1137,6 +1206,37 @@ bool WBufferRenderer::releaseCaptureBuffer()
                                                 currentRenderTarget(), "capture-buffer");
 }
 
+void WBufferRenderer::invalidateDamage()
+{
+    if (m_damageTarget)
+        m_damageTarget->source = 0;
+    state.candidate = 0;
+}
+
+bool WBufferRenderer::confirmContent()
+{
+    if (state.verification && state.verification->expected
+        && (WSGBatchRenderer::failDamageStage("verify") || !state.verification->checkReference())) {
+        invalidateDamage();
+        return false;
+    }
+#ifdef QT_DEBUG
+    if (state.verification && state.verification->overlayEnabled())
+        state.verification->writeOverlay();
+#endif
+    if (state.candidate)
+        state.renderTarget.setContentVersion(state.candidate);
+    return true;
+}
+
+void WBufferRenderer::confirmCommit()
+{
+    if (state.candidate) {
+        m_damageTarget->history.accept(state.candidate);
+        m_damageTarget->committedReference = m_damageTarget->previousReference;
+    }
+}
+
 void WBufferRenderer::endRender(bool completed)
 {
     Q_ASSERT(state.buffer.get());
@@ -1145,6 +1245,7 @@ void WBufferRenderer::endRender(bool completed)
         // mirrors or a valid predecessor for the next verification snapshot.
         invalidateOutput();
     }
+    state.verification.reset();
     m_sceneDirty = !completed;
     [[maybe_unused]] auto wd = QQuickWindowPrivate::get(window());
     {
@@ -1247,6 +1348,7 @@ QSGNode *WBufferRenderer::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData 
 
 void WBufferRenderer::invalidateSceneGraph()
 {
+    invalidateDamage();
     m_mirrorProvider.reset();
     // A detached cursor renderer may still be waiting for deleteLater().
     // Retire its active attachments while the QRhi and slot queue are live,
@@ -1298,6 +1400,7 @@ void WBufferRenderer::cleanTextureProvider()
 
 void WBufferRenderer::resetSources()
 {
+    invalidateDamage();
     for (int i = 0; i < m_sourceList.size(); ++i) {
         destroySource(i);
     }

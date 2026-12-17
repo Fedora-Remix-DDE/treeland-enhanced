@@ -20,7 +20,7 @@ Vendored fork of Qt Quick's `QSGBatchRenderer`.
 - `Q_QUICK_EXPORT` dropped from `Renderer` (same DSO as waylibserver).
 - `QSGNode::m_subtreeRenderableCount` read via waylib's private accessor (Qt friends `QSGBatchRenderer::Renderer` only).
 - Public helpers on `Renderer`: `create()`, `usesDepthBuffer()`, `needsDepthStencil()`
-  and `passStatus()`. An external render
+  and the scoped damage-frame accessors. An external render
   node may disable depth sorting without removing the need for stencil clips.
 - `QSGSamplerDescription` compare/hash/`fromTexture` copied locally (Qt does not export them).
 - Version gates so one copy builds against Qt 6.8.0, 6.11.x and 6.12.x:
@@ -36,7 +36,34 @@ Vendored fork of Qt Quick's `QSGBatchRenderer`.
   If `QSGContext::createDefaultContext()` is not a `QSGDefaultContext`
   (software or another adaptation), that context is kept as `sg`.
 - Extra sources / `WRenderBufferNode` create renderers via `rc->createRenderer()`.
-- `PassStatus` propagates failed rendering operations to the owning output.
+- `wsgdamage_p.h` contains pixel mapping, bounded target history and the draw
+  cost model. `wsgdamageframe_p.h` and `wsgdamage.cpp` track shadow-tree changes
+  across sync and preprocess, then project them separately for each target.
+  Non-trivial data lives outside the zero-initialized node/element pools.
+- `WBufferRenderer` lends the renderer a `DamageFrame` for one tracked pass.
+  The smaller `PassStatus` propagates resource failures to the output even
+  on untracked passes. A partial pass loads color, replaces
+  damaged pixels with the clear color and draws intersecting batches in their
+  original order. Stencil production is independent of color culling. A reference
+  replay uses the prepared batches without invoking draw callbacks again.
+- With `WAYLIB_DAMAGE` unset, Vulkan and GLES2 use `on`: partial or empty
+  draws are allowed. `off` disables tracking and `commit` tracks changes but
+  draws in full. `verify` compares replayable RGBA8
+  and BGRA8 targets to a full redraw. Tracking requires a single-source primary
+  with `DontCare` load policy. Staged output changes, uncertain layer placement
+  and software composition require a complete base. Layer and capture buffers
+  are rebuilt in full when drawn. Qt Software keeps its own damage ring.
+- A live surface may ignore its buffer lock for in-place SHM uploads. A
+  frozen or detached view keeps an ordinary lock and the matching crop.
+  Resume takes the current image and metadata from `WSurface` and damages
+  the whole node. Verify the provider's buffer and native texture before
+  consuming texel damage: a failed import can leave either an empty GL
+  wrapper or the previous Vulkan image. Abort the shared frame and retry
+  after sync, at most three times before waiting for a new item update.
+- Occlusion requires an unclipped, opaque, axis-aligned `QSGSimpleRectNode`
+  with a verified four-corner strip. Its writable geometry can differ from
+  the nominal rectangle. Inset before rounding inward and reject collapsed
+  extents before Qt can normalize them into a nonempty rectangle.
 - GLES imports a mirrored FBO. Its color-preserve flag is scoped to one
   canvas pass. `GlesRenderer` pools private GL render targets and uses a
   separate offscreen QRhi for backdrop copies and effect draws. It loads
@@ -56,6 +83,16 @@ Vendored fork of Qt Quick's `QSGBatchRenderer`.
   or rotated backdrop, an isolated target is cleared and the input quad
   is projected back onto the item's local plane. A half-turn may be stored
   as a negative scale, so matrix flags alone cannot identify raw copies.
+- Only `confirmContent()` marks a buffer repaired, and only `confirmCommit()`
+  advances the output's committed version. An output frame keeps its initial
+  membership across callbacks. `prepareCommit()` runs jobs and checks the
+  frozen projection; dependencies and layer lifetime must still be valid
+  before `commitPrepared()`. This includes capture and cursor locks. If a job
+  detaches a plane on a state-only frame, recheck whether a new primary is
+  needed before clearing the dirty flag. Revocation also prevents `endRender()`
+  from publishing the old buffer, even for untracked and shadow passes.
+  Backend damage arriving after primary recording is rearmed at `renderEnd`,
+  after wlroots and the helper have cleared their frame and dirty flags.
 - A layer is projected and clipped once, before assigning a plane. Software
   composition uses the same integer destination endpoints on the full buffer,
   including the GLES shadow pass. Adding or dropping the overlay source keeps
@@ -65,14 +102,15 @@ Vendored fork of Qt Quick's `QSGBatchRenderer`.
 - A backend may pass the plane test and still reject the commit. Check the
   final acceptance of each active overlay. Even if the primary was accepted
   and the backend advanced `commit_seq`, an incomplete frame cannot advance
-  output state or notify consumers. On failure, the affected output
+  the damage history or notify consumers. On failure, the affected output
   rebuilds a complete base, disables the old planes and composites in software
   until a complete image is accepted. Hidden and clipped-out layers are removed
   from the list mirrored by other outputs.
 - Finalize each producer before recording its dependents. Vulkan copies the
   final canvas into a private texture before releasing the scanout image.
   GLES keeps the input to its shadow pass separate from the final buffer
-  returned by `lastBuffer()` and sampled by mirrors. Project hardware layers separately
+  returned by `lastBuffer()` and sampled by mirrors. Only a tracked single
+  pass supplies a local scene delta. Project hardware layers separately
   through the proxy's fit and rotation, using the logical size of the source
   output. Each producer wakes its direct consumers even if they already took
   a frame event, including when only the source cursor plane moved.
@@ -90,6 +128,8 @@ Vendored fork of Qt Quick's `QSGBatchRenderer`.
   a fresh base for software composition. Invalidating dependent snapshots
   must not rearm the failed installation. Retire active Vulkan attachments
   at scene graph invalidation even when a cursor renderer awaits deletion.
+  See the [test matrix and run
+  instructions](../../../../tests/unit_tests/test_scene_damage/README.md).
 
 ## Upgrade
 

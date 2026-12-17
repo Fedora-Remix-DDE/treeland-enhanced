@@ -38,6 +38,9 @@ QT_BEGIN_NAMESPACE
 
 namespace WSGBatchRenderer
 {
+class DamageTracker;
+struct DamageFrame;
+
 #define QSG_RENDERER_COORD_LIMIT 1000000.0f
 
 inline quint8 wsgNodeMutabilityGroup(const QSGNode *node)
@@ -793,6 +796,7 @@ public:
         m_inheritedClip = clip;
         m_inlineOwner = owner;
     }
+    DamageFrame *setDamageFrame(DamageFrame *frame) { return std::exchange(m_damageFrame, frame); }
     PassStatus &passStatus();
 
 protected:
@@ -841,7 +845,11 @@ private:
 
     friend class Updater;
     friend class RhiVisualizer;
+    friend class DamageTracker;
+
+    std::unique_ptr<DamageTracker> m_damage;
     QMatrix4x4 renderNodeMatrix(const RenderNodeElement *element) const;
+    DamageFrame *m_damageFrame = nullptr;
     void recordBatch(PreparedRenderBatch *batch);
     void runNodeDrawCallbacks(const Batch *batch);
 
