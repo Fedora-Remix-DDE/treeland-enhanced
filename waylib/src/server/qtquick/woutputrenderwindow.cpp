@@ -1807,7 +1807,7 @@ void WOutputRenderWindowPrivate::doRender(OutputHelper *helper, bool doCommit, b
     const auto &format = helper->output()->render_format;
 
     auto *primaryRenderer = helper->bufferRenderer();
-    helper->render(primaryRenderer, format,
+    const bool primaryReady = helper->render(primaryRenderer, format,
                    forceRender ? WOutputBufferRenderer::RenderFlags(WOutputBufferRenderer::ForceRender)
                                : WOutputBufferRenderer::RenderFlags(),
                    helper->outputViewport()->colorLoadPolicy());
@@ -1820,7 +1820,8 @@ void WOutputRenderWindowPrivate::doRender(OutputHelper *helper, bool doCommit, b
         helper->addHighlightFrame(primaryRenderer);
     }
 
-    WOutputBufferRenderer *bufferRenderer = helper->afterRender(forceRender);
+    WOutputBufferRenderer *bufferRenderer = primaryReady || helper->extraState()
+        ? helper->afterRender(forceRender) : nullptr;
     rendererList.clear();
 
     Q_EMIT q->afterRendering();

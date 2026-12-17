@@ -79,7 +79,7 @@ public:
     bool isColorPreserved() const;
 
     bool beginRender(wlr_buffer *target, WGlobal::ColorLoadPolicy mode);
-    void render(const WDamageRegion &bufferAgeDamage = WDamageRegion(true));
+    bool render(const WDamageRegion &bufferAgeDamage = WDamageRegion(true));
     virtual void endRender();
 
     bool settleDamage();

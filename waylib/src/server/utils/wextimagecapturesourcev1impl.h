@@ -50,8 +50,7 @@ private:
     void start(bool with_cursors);
     void releaseRendering();
     void schedule_frame(bool schedule_frame);
-    void copy_frame(wlr_ext_image_copy_capture_frame_v1 *dst_frame,
-                    wlr_ext_image_capture_source_v1_frame_event *frame_event);
+    void copy_frame(wlr_ext_image_copy_capture_frame_v1 *dst_frame);
     void renderShm(wlr_ext_image_copy_capture_frame_v1 *frame, wlr_buffer *buffer,
                    const WDamageRegion &bufferAgeDamage);
     bool beginRender(wlr_ext_image_copy_capture_frame_v1 *frame, wlr_buffer *buffer,

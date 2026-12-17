@@ -125,7 +125,11 @@ wlr_buffer *WOutputBufferRenderer::render(uint32_t format, RenderFlags flags,
     // areas not covered by scene geometry. Do not retain stale swapchain pixels.
     WPixmanRegion ageDamage;
     wlr_damage_ring_rotate_buffer(m_damageRing.get(), buffer.get(), ageDamage);
-    render(WDamageRegion(ageDamage));
+    if (!render(WDamageRegion(ageDamage))) {
+        wlr_damage_ring_add_whole(m_damageRing.get());
+        WBufferRenderer::endRender();
+        return nullptr;
+    }
 
     return buffer.get();
 }

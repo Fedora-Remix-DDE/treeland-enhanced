@@ -502,7 +502,7 @@ bool WBufferRenderer::beginRender(wlr_buffer *target, WGlobal::ColorLoadPolicy m
     d->state.sgRenderTarget = sgRT;
     return true;
 }
-void WBufferRenderer::render(const WDamageRegion &bufferAgeDamage)
+bool WBufferRenderer::render(const WDamageRegion &bufferAgeDamage)
 {
     Q_D(WBufferRenderer);
 
@@ -578,7 +578,9 @@ void WBufferRenderer::render(const WDamageRegion &bufferAgeDamage)
                 W_PRIVATE_MEMBER(*bn, QSGSoftRenderableNode_m_opacity_tag{}) = clearColor ? 1 : 0;
             }
 #endif
-            if (viewport->isFull())
+            // Capture can hand us a fresh client buffer even if no scene node
+            // changed. A whole-buffer age repair must dirty the software tree.
+            if (viewport->isFull() || bufferAgeDamage.isFull)
                 softwareRenderer->markDirty();
             // For software renderer, update the dirty parts relative to the last paint device.
             if (!bufferAge.isEmpty()) {
@@ -720,6 +722,11 @@ void WBufferRenderer::render(const WDamageRegion &bufferAgeDamage)
     if (d->renderHelper)
         d->renderHelper->finishVulkanRenderTarget(d->state.sgRenderTarget.cb, d->state.renderTarget);
 #endif
+    if (d->batchRenderer && !d->batchRenderer->renderSucceeded()) {
+        d->state.target.reset();
+        markFullDamage();
+        return false;
+    }
 
     { // after render
         if (!softwareRenderer) {
@@ -804,6 +811,7 @@ void WBufferRenderer::render(const WDamageRegion &bufferAgeDamage)
 
     if (d->shouldCacheBuffer())
         wTextureProvider()->setBuffer(d->state.target.get());
+    return true;
 }
 
 void WBufferRenderer::endRender()

@@ -50,6 +50,9 @@
 
 // QSGNode friends QSGBatchRenderer::Renderer, not this fork.
 W_DECLARE_PRIVATE_MEMBER(WSG_QSGNode_m_subtreeRenderableCount, QSGNode, m_subtreeRenderableCount, int);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+W_DECLARE_PRIVATE_MEMBER(WSG_QSGNode_d_ptr, QSGNode, d_ptr, QScopedPointer<QSGNodePrivate>);
+#endif
 W_DECLARE_PRIVATE_MEMBER(WSG_QSGBasicInternalRect_m_rect,
                          QSGBasicInternalRectangleNode,
                          m_rect,
@@ -190,6 +193,18 @@ WPixmanRegion redrawRegionForBackdropSamples(const WPixmanRegion &redraw,
 } // namespace
 
 namespace WSGBatchRenderer {
+
+quint8 wsgNodeMutabilityGroup(const QSGNode *node)
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+    // Release Qt does not export QSGNodePrivate::mutabilityGroup().
+    const auto &data = W_PRIVATE_MEMBER(*node, WSG_QSGNode_d_ptr{});
+    return data ? data->m_mutabilityGroup : 0;
+#else
+    Q_UNUSED(node);
+    return 0;
+#endif
+}
 
 
 #define DECLARE_DEBUG_VAR(variable) \
@@ -5165,6 +5180,7 @@ void Renderer::finishDamagePassLogs(bool recorded)
 
 void Renderer::render()
 {
+    m_renderSucceeded = false;
     // Gracefully handle the lack of a render target - some autotests may rely
     // on this in odd cases.
     if (!renderTarget().rt) {
@@ -5174,8 +5190,10 @@ void Renderer::render()
     }
 
     prepareRenderPass(&m_mainRenderPassContext);
-    if (m_damageTree && m_damageTree->scissorEnabled
-        && m_damageTree->nativeScissors.isEmpty()) {
+    m_renderSucceeded = m_mainRenderPassContext.valid;
+    if (!m_mainRenderPassContext.valid
+        || (m_damageTree && m_damageTree->scissorEnabled
+            && m_damageTree->nativeScissors.isEmpty())) {
         m_mainRenderPassContext.valid = false;
         finishDamagePassLogs(false);
         return;
@@ -5516,6 +5534,10 @@ void Renderer::prepareRenderPass(RenderPassContext *ctx)
     if (m_visualizer->mode() != Visualizer::VisualizeNothing)
         m_visualizer->prepareVisualize();
 
+    if (m_damageTree && m_damageTree->damageClearEnabled && tracksDamage()
+        && !m_damageTree->nativeScissors.isEmpty()) {
+        ctx->valid = prepareDamageClear();
+    }
     renderTarget().cb->resourceUpdate(m_resourceUpdates);
     m_resourceUpdates = nullptr;
 
@@ -5561,20 +5583,11 @@ QVector<QRect> Renderer::damageScissors() const
     return m_damageTree->nativeScissors;
 }
 
-void Renderer::renderDamageClear(QRhiCommandBuffer *cb)
+bool Renderer::prepareDamageClear()
 {
-    // The pass preserves color so undamaged pixels keep the last presented
-    // frame. A partial repaint then draws only the damaged pixels, and
-    // translucent content composited over its own previous output would
-    // accumulate (menu shadows, rounded corners). Writing the clear color
-    // with replace semantics into exactly the damage rects first makes a
-    // partial repaint produce the same pixels as a full clear + redraw.
-    auto *rt = renderTarget().rt;
-    if (!rt || m_damageTree->nativeScissors.isEmpty())
-        return;
     // The flatcolor shader takes one matrix per view.
     if (renderTarget().multiViewCount > 1)
-        return;
+        return false;
 
     if (!m_damageClear.vs.isValid()) {
         m_damageClear.vs = QSGMaterialShaderPrivate::loadShader(
@@ -5585,35 +5598,36 @@ void Renderer::renderDamageClear(QRhiCommandBuffer *cb)
             QLatin1String(":/qt-project.org/scenegraph/shaders_ng/flatcolor.frag.qsb"));
     }
     if (!m_damageClear.vs.isValid() || !m_damageClear.fs.isValid())
-        return;
+        return false;
 
     if (!m_damageClear.ubuf) {
-        m_damageClear.ubuf = m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer,
-                                              20 * sizeof(float));
-        if (!m_damageClear.ubuf->create())
-            return;
+        std::unique_ptr<QRhiBuffer> uniforms(m_rhi->newBuffer(QRhiBuffer::Dynamic,
+                                                            QRhiBuffer::UniformBuffer,
+                                                            20 * sizeof(float)));
+        std::unique_ptr<QRhiBuffer> vertices(m_rhi->newBuffer(QRhiBuffer::Immutable,
+                                                            QRhiBuffer::VertexBuffer,
+                                                            4 * 4 * sizeof(float)));
+        if (!uniforms->create() || !vertices->create())
+            return false;
 
-        m_damageClear.vbuf = m_rhi->newBuffer(QRhiBuffer::Immutable, QRhiBuffer::VertexBuffer,
-                                              4 * 4 * sizeof(float));
-        if (!m_damageClear.vbuf->create())
-            return;
+        std::unique_ptr<QRhiShaderResourceBindings> bindings(m_rhi->newShaderResourceBindings());
+        bindings->setBindings({
+            QRhiShaderResourceBinding::uniformBuffer(
+                0, QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage,
+                uniforms.get()),
+        });
+        if (!bindings->create())
+            return false;
+
         // Full-target triangle strip in NDC; the scissor selects the region.
         const float verts[] = { -1.f, -1.f, 0.f, 1.f,
                                 1.f, -1.f, 0.f, 1.f,
                                 -1.f, 1.f, 0.f, 1.f,
                                 1.f, 1.f, 0.f, 1.f };
-        QRhiResourceUpdateBatch *rub = m_rhi->nextResourceUpdateBatch();
-        rub->uploadStaticBuffer(m_damageClear.vbuf, verts);
-        cb->resourceUpdate(rub);
-
-        m_damageClear.srb = m_rhi->newShaderResourceBindings();
-        m_damageClear.srb->setBindings({
-            QRhiShaderResourceBinding::uniformBuffer(
-                0, QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage,
-                m_damageClear.ubuf),
-        });
-        if (!m_damageClear.srb->create())
-            return;
+        m_resourceUpdates->uploadStaticBuffer(vertices.get(), verts);
+        m_damageClear.ubuf = uniforms.release();
+        m_damageClear.vbuf = vertices.release();
+        m_damageClear.srb = bindings.release();
     }
 
     if (!m_damageClear.ps || m_damageClear.rpDesc != renderTarget().rpDesc) {
@@ -5632,11 +5646,11 @@ void Renderer::renderDamageClear(QRhiCommandBuffer *cb)
         ps->setVertexInputLayout(layout);
         ps->setShaderResourceBindings(m_damageClear.srb);
         ps->setRenderPassDescriptor(renderTarget().rpDesc);
-        ps->setSampleCount(rt->sampleCount());
+        ps->setSampleCount(renderTarget().rt->sampleCount());
         if (!ps->create()) {
-            qWarning("Failed to build the damage clear pipeline");
+            qCWarning(lcWlRenderer, "Failed to build the damage clear pipeline");
             delete ps;
-            return;
+            return false;
         }
         m_damageClear.ps = ps;
         m_damageClear.rpDesc = renderTarget().rpDesc;
@@ -5649,10 +5663,18 @@ void Renderer::renderDamageClear(QRhiCommandBuffer *cb)
     buf[17] = float(m_pstate.clearColor.greenF());
     buf[18] = float(m_pstate.clearColor.blueF());
     buf[19] = float(m_pstate.clearColor.alphaF());
-    QRhiResourceUpdateBatch *rub = m_rhi->nextResourceUpdateBatch();
-    rub->updateDynamicBuffer(m_damageClear.ubuf, 0, sizeof(buf), buf);
-    cb->resourceUpdate(rub);
+    // Upload with the regular batch data, outside the open QRhi render pass.
+    m_resourceUpdates->updateDynamicBuffer(m_damageClear.ubuf, 0, sizeof(buf), buf);
+    return true;
+}
 
+void Renderer::renderDamageClear(QRhiCommandBuffer *cb)
+{
+    if (m_damageTree->nativeScissors.isEmpty())
+        return;
+
+    // Replace the damaged pixels before blending translucent content over
+    // them; the rest of the preserved attachment still holds valid pixels.
     cb->setViewport(m_pstate.viewport);
     cb->setGraphicsPipeline(m_damageClear.ps);
     cb->setShaderResources(m_damageClear.srb);
@@ -5681,8 +5703,10 @@ void Renderer::recordRenderPass(RenderPassContext *ctx)
     // or
     //    prepare, record
 
-    if (!ctx->valid)
+    if (!ctx->valid) {
         qWarning("recordRenderPass() called without a prepared render pass context");
+        return;
+    }
 
     ctx->valid = false;
 

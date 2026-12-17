@@ -55,15 +55,7 @@ namespace WSGBatchRenderer
 
 #define QSG_RENDERER_COORD_LIMIT 1000000.0f
 
-inline quint8 wsgNodeMutabilityGroup(const QSGNode *node)
-{
-    // Qt 6.12 declares QSGNodePrivate::mutabilityGroup() but only marks the
-    // class Q_AUTOTEST_EXPORT, so the symbol is missing from release builds.
-    // The vendored renderer follows Qt 6.11 invalidation rules, so keep the
-    // group neutral instead of linking against a private Qt symbol.
-    Q_UNUSED(node);
-    return 0;
-}
+quint8 wsgNodeMutabilityGroup(const QSGNode *node);
 
 struct Vec;
 struct Rect;
@@ -839,6 +831,7 @@ public:
     // Debug: the native scissor rects of the pass being recorded, in target
     // pixels. Empty when the pass is not clipped to damage.
     QVector<QRect> damageScissors() const;
+    bool renderSucceeded() const { return m_renderSucceeded; }
     // A nested renderer draws into the enclosing pass' target, so it must
     // stay inside the enclosing pass' damage region instead of replacing it.
     void setNestedScissors(const QVector<QRect> &scissors);
@@ -1067,6 +1060,8 @@ private:
         QShader fs;
         inline void reset();
     } m_damageClear;
+    bool m_renderSucceeded = true;
+    bool prepareDamageClear();
     void renderDamageClear(QRhiCommandBuffer *cb);
 
     inline int mergedIndexElemSize() const;
