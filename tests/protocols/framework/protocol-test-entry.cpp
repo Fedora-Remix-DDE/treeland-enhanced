@@ -93,7 +93,9 @@ private Q_SLOTS:
                 }
             }
 
-            if (!output->isEnabled() || !m_server->getOutput(output))
+            // Only assist initial fixture setup. A native enable during a
+            // protocol apply does not make that head part of the desktop yet.
+            if (m_clientStarted || !output->isEnabled() || !m_server->getOutput(output))
                 return;
 
             auto *layout = m_server->rootSurfaceContainer()->outputLayout();
@@ -134,6 +136,7 @@ private Q_SLOTS:
         QTRY_VERIFY2_WITH_TIMEOUT(fixtureReady(), "protocol fixture did not become ready", 20s);
         QEventLoop loop;
         connect(this, &ProtocolTest::clientFinished, &loop, &QEventLoop::quit);
+        m_clientStarted = true;
         QVERIFY2(pthread_create(&m_thread, nullptr, runClient, &m_context) == 0,
                  "failed to start protocol client");
         loop.exec();
@@ -200,6 +203,7 @@ private:
     QByteArray m_socketName;
     ClientThreadContext m_context;
     pthread_t m_thread {};
+    bool m_clientStarted = false;
 };
 }
 

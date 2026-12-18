@@ -53,6 +53,7 @@
 #include <QSGSimpleRectNode>
 #include <QRunnable>
 #include <QScopedValueRollback>
+#include <QTimer>
 #include <algorithm>
 #include <memory>
 #include <vector>
@@ -218,6 +219,7 @@ public:
         QObject::connect(outputViewport()->output(), &WOutput::scaleChanged, this, &OutputHelper::updateSceneDPR);
         QObject::connect(outputViewport()->output(), &WOutput::forceSoftwareCursorChanged,
                          this, &OutputHelper::update);
+        QObject::connect(outputViewport()->output(), &WOutput::enabledChanged, this, &OutputHelper::updateSceneDPR);
         if (WRenderHelper::isVulkanRenderer(output()->renderer))
             m_present.init(&output()->events.present, this, &OutputHelper::present);
         updateHighlightItem();
@@ -1882,6 +1884,14 @@ bool OutputHelper::tryToHardwareCursor(const LayerData *layer)
 
     const auto hotSpot = layer->renderMatrix.map(layer->layer->layer->cursorHotSpot()
                                                  * devicePixelRatio()).toPoint();
+    if (usePlane) {
+        const QRect bufferRect(0, 0, buffer->width, buffer->height);
+        if (!bufferRect.contains(hotSpot)) {
+            qCDebug(lcWlRenderer) << "Using software cursor on" << out->name
+                                  << "for hotspot" << hotSpot << "outside" << bufferRect;
+            usePlane = false;
+        }
+    }
     const auto pos = layer->mapToOutput.topLeft() + hotSpot;
     wlr_box point { .x = pos.x(), .y = pos.y(), .width = 0, .height = 0 };
     const auto size = outputViewport()->output()->size();
@@ -2121,8 +2131,11 @@ void WOutputRenderWindowPrivate::init(OutputHelper *helper)
 {
     QMetaObject::invokeMethod(helper, &WOutputHelper::scheduleFrame, Qt::QueuedConnection);
     helper->init();
-    QObject::connect(helper->outputViewport(), &WOutputViewport::dependsChanged, helper, [this] {
+    QObject::connect(helper->outputViewport(), &WOutputViewport::dependsChanged, helper, [this, helper] {
         sortOutputs();
+        updateSceneDPR();
+        helper->markFullDamage();
+        helper->update();
     });
 
     for (auto layer : std::as_const(layers)) {
@@ -2227,15 +2240,31 @@ void WOutputRenderWindowPrivate::updateSceneDPR()
         return;
     }
 
-    qreal maxDPR = 0.0;
-
+    qreal maxDPR = 1.0;
     for (auto o : std::as_const(outputs)) {
-        if (o->outputViewport()->output()->scale() > maxDPR)
-            maxDPR = o->outputViewport()->output()->scale();
+        // A mirror samples its producer's texture at its own panel DPR.
+        // It must not rescale the desktop or the X11 coordinate space.
+        const auto *viewport = o->outputViewport();
+        const auto *output = viewport->output();
+        if (output && (output->isEnabled() || output->layout()) && viewport->depends().isEmpty())
+            maxDPR = qMax(maxDPR, qreal(output->scale()));
     }
+    if (qFuzzyCompare(maxDPR, platformWindow->devicePixelRatio()))
+        return;
 
     setSceneDevicePixelRatio(maxDPR);
     Q_EMIT q->effectiveDevicePixelRatioChanged(maxDPR);
+    // The change can arrive inside commit(), before resetState() clears
+    // the dirty bit. Refresh shared glyph/texture resources on the next sync.
+    for (auto *helper : std::as_const(outputs)) {
+        if (helper->willBeEnabled())
+            QMetaObject::invokeMethod(helper, [helper] {
+                if (helper->output()) {
+                    helper->markFullDamage();
+                    helper->update();
+                }
+            }, Qt::QueuedConnection);
+    }
 }
 
 void WOutputRenderWindowPrivate::sortOutputs()
@@ -2343,6 +2372,10 @@ void WOutputRenderWindowPrivate::inspectSceneAndScheduleFrames(OutputHelper *cur
         beginFailures = 0;
 
         inspectSceneStage = InspectSceneStage::BeforeSync;
+        // Painting other viewports can consume Qt's coalesced notification.
+        // Rearm it before syncing new scene changes.
+        if (renderer)
+            renderer->clearChangedFlag();
         rc()->sync();
         inspectSceneStage = InspectSceneStage::AfterSync;
 
@@ -2495,6 +2528,7 @@ void WOutputRenderWindowPrivate::doRender(OutputHelper *helper, bool doCommit, b
     runAndClearJobs(&beforeRenderingJobs);
 
     QPointer<WOutputBufferRenderer> primaryRenderer, bufferRenderer;
+    bool primaryChanged = false;
     if (helper->output() && helper->willBeEnabled() && !frameFailed) {
         presentationOutput = doCommit && !helper->outputViewport()->offscreen()
             ? helper->outputViewport()->output() : nullptr;
@@ -2506,6 +2540,9 @@ void WOutputRenderWindowPrivate::doRender(OutputHelper *helper, bool doCommit, b
         const bool primaryReady = helper->render(primaryRenderer, helper->output()->render_format, renderFlags,
                                                   helper->outputViewport()->colorLoadPolicy()) != nullptr;
         if (primaryReady) {
+            // Layer composition can end the primary render before commit.
+            primaryChanged = primaryRenderer->currentBuffer()
+                && !primaryRenderer->lastFlushRegion().isEmpty();
             // A reused buffer has empty flush/render regions; do not feed the
             // previous frame's damage to the highlight overlay a second time.
             if (primaryRenderer->currentBuffer()
@@ -2575,6 +2612,7 @@ void WOutputRenderWindowPrivate::doRender(OutputHelper *helper, bool doCommit, b
 
     QList<QPointer<WOutput>> committedOutputs;
 
+    const bool primaryNeedsPublish = helper->needsFullCommit || primaryChanged;
     bool didCommit = false;
     if (doCommit && !frameFailed && helper->output()) {
         didCommit = helper->commit(bufferRenderer);
@@ -2585,6 +2623,22 @@ void WOutputRenderWindowPrivate::doRender(OutputHelper *helper, bool doCommit, b
             WRenderHelper::disableVulkanFrameFence(rhi);
             if (rhi->finish() != QRhi::FrameOpSuccess)
                 synchronizationFailed = true;
+        }
+    }
+
+    if (didCommit && primaryNeedsPublish) {
+        // A published source texture can dirty its proxies after the scene
+        // inspection. Wake the mirrors even when the rest of QML is idle.
+        for (auto *dependent : std::as_const(outputs)) {
+            if (dependent == helper
+                || !dependent->outputViewport()->depends().contains(helper->outputViewport()))
+                continue;
+            if (rhi) {
+                requestInspectScene();
+                break; // One inspection settles the damage for every viewport.
+            }
+            dependent->bufferRenderer()->markFullDamage();
+            dependent->scheduleFrame();
         }
     }
 
@@ -2613,7 +2667,10 @@ void WOutputRenderWindowPrivate::doRender(OutputHelper *helper, bool doCommit, b
             helper->rejectPendingCommit();
         } else {
             helper->markFullDamage();
-            helper->update();
+            // A synchronous retry adds another Wayland idle callback while
+            // the idle queue is being drained. After a VT release this can
+            // keep retrying without ever dispatching the seat's pause event.
+            QTimer::singleShot(std::chrono::milliseconds(16), helper, &OutputHelper::update);
         }
     }
     if (vulkan)

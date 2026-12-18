@@ -164,10 +164,9 @@ public:
     // logical size after transform and scale.
     void applyGeometry(const QSize &modePixels, WOutput::Transform transform, qreal scale);
     // Request a rotation of this output. The output QML registers a handler
-    // (rotationOutputHandler) that animates the viewport and commits the
-    // transform at its halfway point; without a handler the rotation is
-    // applied immediately.
-    Q_INVOKABLE void rotationOutput(WOutput::Transform transform);
+    // (rotationOutputHandler) that animates the viewport. Standalone rotations
+    // commit at the halfway point; a configuration stages its own transform.
+    Q_INVOKABLE void rotationOutput(WOutput::Transform transform, bool commitTransform = true);
     // QML only: called by the rotation animation at its halfway point. C++
     // callers must use rotationOutput() instead, so the visual and the state
     // stay in sync. (QML cannot invoke a private Q_INVOKABLE.)
@@ -282,6 +281,8 @@ private:
     // Rotate the QML viewport to match an output transform. The buffer is
     // rotated at scanout, so the viewport carries the opposing rotation.
     void setViewportRotation(WOutput::Transform transform);
+    CommitColorResult finishColorCommit(OutputConfig *target, bool success,
+                                        qreal brightness, uint32_t colorTemperature);
 
     std::optional<QPointF> calculateBasePosition(SurfaceWrapper *surface, const QPointF &dPos) const;
     void unconstrainPopupSurface(SurfaceWrapper *surface);

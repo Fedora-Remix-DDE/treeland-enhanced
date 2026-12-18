@@ -86,8 +86,8 @@ OutputItem {
         // Rotation requests (protocol or menu) go through
         // Output::rotationOutput(); this handler provides the animation.
         Component.onCompleted: {
-            treelandOutput.rotationOutputHandler = function(transform) {
-                outputViewport.rotationOutput(transform)
+            treelandOutput.rotationOutputHandler = function(transform, commitTransform) {
+                outputViewport.rotationOutput(transform, commitTransform)
             }
         }
 
@@ -104,20 +104,31 @@ OutputItem {
             }
         }
 
-        function rotationOutput(orientation) {
+        function rotationOutput(orientation, commitTransform) {
             setTransform.stop()
 
-            if (!(WaylandServer.config?.animationOutputRotation ?? true)) {
-                // Apply the visual value and the real transform together instead
-                // of waiting for the half-way timer.
+            // A resolution/scale-only request (or a rollback) must also
+            // cancel any transform still queued for the animation midpoint.
+            if (orientation === output?.orientation) {
                 rotationAnimator.complete()
                 rotation = rotationAngle(orientation)
-                treelandOutput.setTransform(orientation)
                 return
             }
 
-            setTransform.scheduleTransform = orientation
-            setTransform.start()
+            if (!(WaylandServer.config?.animationOutputRotation ?? true)) {
+                rotationAnimator.complete()
+                rotation = rotationAngle(orientation)
+                if (commitTransform)
+                    treelandOutput.setTransform(orientation)
+                return
+            }
+
+            // The output configuration commits transform with mode and scale.
+            // Only the standalone rotation uses the midpoint timer.
+            if (commitTransform) {
+                setTransform.scheduleTransform = orientation
+                setTransform.start()
+            }
             rotationAnimator.to = rotationAngle(orientation)
             rotationAnimator.from = rotation
             rotationAnimator.start()

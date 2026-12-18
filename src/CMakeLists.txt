@@ -229,6 +229,8 @@ qt_add_qml_module(libtreeland
         output/backlight.cpp
         output/outputmanager.cpp
         output/outputmanager.h
+        output/outputsyncpolicy.cpp
+        output/outputsyncpolicy.h
         output/placementtracker.cpp
         output/placementtracker.h
         placement/cascadesequencer.cpp

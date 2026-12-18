@@ -19,10 +19,14 @@
 #include "treelandconfig.hpp"
 
 #include <wbackend.h>
+#include <wbufferrenderer.h>
+#include <wbufferdumper.h>
 #include <wcursor.h>
 #include <woutput.h>
 #include <woutputitem.h>
 #include <woutputlayout.h>
+#include <woutputrenderwindow.h>
+#include <woutputviewport.h>
 #include <wscopedvalue.h>
 #include <wlr_all.h>
 
@@ -33,10 +37,13 @@
 #include <QDBusMessage>
 #include <QDBusObjectPath>
 #include <QDBusVariant>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QList>
 #include <QMetaObject>
 #include <QPointer>
+#include <QQmlComponent>
+#include <QQmlEngine>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QThread>
@@ -757,6 +764,18 @@ private Q_SLOTS:
         QCOMPARE(wout->orientation(), WOutput::Transform::R90);
         QCOMPARE(added->geometry().topLeft(), QPointF(2000, 0));
         QVERIFY2(added->isActive(), "saved-config restore must mark the output active");
+        // A backend can renegotiate a mode outside output-management. The
+        // viewport follows the committed size but retains its rotation.
+        auto *viewport = added->screenViewport();
+        QVERIFY(viewport);
+        const qreal rotation = viewport->rotation();
+        WOutputStateGuard state;
+        wlr_output_state_set_custom_mode(state.get(), 1536, 864, 60000);
+        QVERIFY(wlr_output_commit_state(wout->handle(), state.get()));
+        QCOMPARE(wout->size(), QSize(1536, 864));
+        QCOMPARE(viewport->size(), QSizeF(1024, 576));
+        QCOMPARE(added->geometry(), QRectF(2000, 0, 576, 1024));
+        QCOMPARE(viewport->rotation(), rotation);
     }
 
     // DPMS is a power operation, not a topology one: switching the panel off must
@@ -876,6 +895,111 @@ private Q_SLOTS:
         QVERIFY2(restored->isActive(), "leaving copy mode must keep the output in the desktop");
         QVERIFY2(restored->isEnabled(), "leaving copy mode brings the output back up awake");
         QVERIFY(layout->outputs().contains(restored->output()));
+    }
+
+    void mirrorUsesWholeFractionallyScaledRotatedSourceBuffer()
+    {
+        auto *server = WaylandServer::instance();
+        auto *outputManager = server->outputHardware();
+        auto *groups = find_server_interface<OutputGroupManagerInterfaceV1>(server);
+        QVERIFY(outputManager && groups);
+        for (const auto &group : groups->effectiveGroups())
+            QVERIFY(groups->dissolveGroup(group.name));
+        QTRY_COMPARE(outputManager->mode(), OutputManager::Mode::Extension);
+
+        auto *source = outputManager->findOutputByUuid(QString::fromLatin1(kUuid1));
+        QVERIFY(source && source->isSource() && source->output());
+        auto *native = source->output()->handle();
+        WOutputStateGuard previous;
+        wlr_output_state_set_custom_mode(previous.get(), native->width, native->height,
+                                         native->refresh);
+        wlr_output_state_set_scale(previous.get(), native->scale);
+        wlr_output_state_set_transform(previous.get(), native->transform);
+        const auto restore = qScopeGuard([&] {
+            wlr_output_commit_state(native, previous.get());
+            source->applyPendingGeometry();
+        });
+
+        WOutputStateGuard mode;
+        wlr_output_state_set_custom_mode(mode.get(), 1367, 767, 60000);
+        wlr_output_state_set_scale(mode.get(), 1.25f);
+        wlr_output_state_set_transform(mode.get(), WL_OUTPUT_TRANSFORM_90);
+        QVERIFY(wlr_output_commit_state(native, mode.get()));
+        source->applyPendingGeometry();
+
+        const auto mirrorUuid = QString::fromLatin1(kUuid2);
+        const auto group = groups->createGroup(source->uuid(), {mirrorUuid});
+        QVERIFY(!group.isEmpty());
+        QTRY_COMPARE(outputManager->mode(), OutputManager::Mode::Copy);
+        auto *mirror = outputManager->findOutputByUuid(mirrorUuid);
+        QVERIFY(mirror && mirror->proxyOutput() == source && mirror->outputItem());
+        QCOMPARE(mirror->outputItem()->property("sourcePixelSize").toSizeF(), QSizeF(1367, 767));
+    }
+
+    void mirrorPresentsSourceChangesWhenIdle()
+    {
+        auto *server = WaylandServer::instance();
+        auto *outputManager = server->outputHardware();
+        auto *groups = find_server_interface<OutputGroupManagerInterfaceV1>(server);
+        QVERIFY(outputManager && groups);
+        for (const auto &group : groups->effectiveGroups())
+            QVERIFY(groups->dissolveGroup(group.name));
+        QTRY_COMPARE(outputManager->mode(), OutputManager::Mode::Extension);
+
+        auto *source = outputManager->findOutputByUuid(QString::fromLatin1(kUuid1));
+        const auto mirrorUuid = QString::fromLatin1(kUuid2);
+        QVERIFY(source && source->outputItem());
+        const auto group = groups->createGroup(source->uuid(), {mirrorUuid});
+        QVERIFY(!group.isEmpty());
+        const auto dissolve = qScopeGuard([&] { groups->dissolveGroup(group); });
+        QTRY_COMPARE(outputManager->mode(), OutputManager::Mode::Copy);
+        auto *mirror = outputManager->findOutputByUuid(mirrorUuid);
+        QVERIFY(mirror && mirror->proxyOutput() == source);
+
+        auto *root = server->rootSurfaceContainer();
+        auto *window = server->window();
+        auto *engine = qmlEngine(window);
+        QVERIFY(root && engine);
+        QQmlComponent component(engine);
+        component.setData("import QtQuick\nRectangle { width: 160; height: 160; color: \"#ff006e\" }", {});
+        std::unique_ptr<QQuickItem> marker(qobject_cast<QQuickItem *>(component.create()));
+        QVERIFY2(marker, qPrintable(component.errorString()));
+        marker->setParentItem(root);
+        marker->setZ(1000);
+        marker->setPosition(source->geometry().center() - QPointF(80, 80));
+
+        const auto centerPixel = [window](Output *output) {
+            QImage image;
+            auto *buffer = output->screenViewport()->bufferRenderer()->lastBuffer();
+            if (!buffer || WBufferDumper::dumpBufferToImage(buffer, window->renderer(), image)
+                != WBufferDumper::DumpResult::Success)
+                return QColor();
+            return image.pixelColor(image.rect().center());
+        };
+        const QColor initial(255, 0, 110);
+        const QColor updated(0, 221, 144);
+        QTRY_COMPARE(centerPixel(source), initial);
+        QTRY_COMPARE(centerPixel(mirror), initial);
+
+        auto mirrorCommit = mirror->output()->handle()->commit_seq;
+        QElapsedTimer idle;
+        idle.start();
+        const auto mirrorIsIdle = [&] {
+            const auto current = mirror->output()->handle()->commit_seq;
+            if (current != mirrorCommit) {
+                mirrorCommit = current;
+                idle.restart();
+            }
+            return idle.hasExpired(150);
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(mirrorIsIdle(), 3s);
+
+        QVERIFY(marker->setProperty("color", updated));
+        QTRY_COMPARE(centerPixel(source), updated);
+        QTRY_COMPARE(centerPixel(mirror), updated);
+        QVERIFY(mirror->output()->handle()->commit_seq != mirrorCommit);
+        idle.restart();
+        QTRY_VERIFY_WITH_TIMEOUT(mirrorIsIdle(), 3s);
     }
 
     void extensionToCopyModeRemovesMirrorFromLayoutAndClampsCursor()
@@ -1141,6 +1265,14 @@ private Q_SLOTS:
         QCOMPARE(server->globalConfig()->primaryOutputId(), out1Id);
 
         // A. set_source from out3 to out4: runtime primary follows out4.
+        // A role change must never power-cycle a connected output, including
+        // the mirror that stays in the group but changes its source.
+        auto *mirror = outputManager->findOutputByUuid(QString::fromLatin1(kUuid1));
+        QVERIFY(mirror && !mirror->isSource() && mirror->output());
+        auto *wout1 = mirror->output();
+        QSignalSpy mirrorEnabled(wout1, &WOutput::enabledChanged);
+        QSignalSpy promotedEnabled(wout4, &WOutput::enabledChanged);
+        const auto promotedScale = wout4->scale();
         const qlonglong newerSourceTime = QDateTime::currentMSecsSinceEpoch() + 10000;
         outputManager->writeOutputGroupMembership(
             out4Uuid, groupName, newerSourceTime, newerSourceTime);
@@ -1157,6 +1289,9 @@ private Q_SLOTS:
             5s);
         QCOMPARE(root->primaryOutput(), outputManager->findOutputByUuid(out4Uuid));
         QCOMPARE(server->globalConfig()->primaryOutputId(), out1Id);
+        QCOMPARE(mirrorEnabled.count(), 0);
+        QCOMPARE(promotedEnabled.count(), 0);
+        QCOMPARE(wout4->scale(), promotedScale);
 
         // B. Disable current source (out4): runtime primary moves to promoted
         // source out3 (never unrelated out2), keeping config on out1Id.

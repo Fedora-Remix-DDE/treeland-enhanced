@@ -12,6 +12,7 @@
 #include "utils/graphicsplatform.h"
 #include "modules/output-group/outputgroupmanagerinterfacev1.h"
 #include "output.h"
+#include "outputsyncpolicy.h"
 #include "outputconfig.hpp"
 #include "placement/placement.h"
 #include "placementtracker.h"
@@ -41,6 +42,7 @@
 #include <woutputitem.h>
 #include <woutputrenderwindow.h>
 #include <woutputviewport.h>
+#include <wrenderhelper.h>
 #include <wxdgoutput.h>
 
 #include <rhi/qrhi.h>
@@ -342,20 +344,38 @@ void OutputManager::setBackend(WBackend *backend)
 
 void OutputManager::selectSession(Session *session)
 {
-    ++m_sessionGeneration;
+    const bool switching = m_session != session;
+    if (switching && applyingConfiguration()) {
+        auto &pending = m_pendingOutputConfig;
+        if (pending.config && pending.protocol)
+            pending.protocol->sendResult(pending.config, false);
+        pending.config = nullptr;
+        pending.protocol = nullptr;
+        if (!pending.restoring)
+            cancelPendingConfiguration();
+    }
     for (auto *output : std::as_const(m_outputs)) {
         auto *viewport = ownOutputViewport(output->output());
         auto *window = viewport ? viewport->outputRenderWindow() : nullptr;
-        if (auto *helper = window ? window->getOutputHelper(viewport) : nullptr)
-            helper->setExtraState({});
+        if (auto *helper = window ? window->getOutputHelper(viewport) : nullptr) {
+            // dde-seatd can keep the session active across a VT switch, so the
+            // output/helper is not recreated. The kernel CRTC may have been
+            // left on the fbcon mode; only force a modeset when the kernel
+            // really diverged, otherwise the session switch itself would
+            // trigger an unnecessary modeset and flicker.
+            if (helper->kernelModeOutOfSync())
+                helper->forceModeset();
+            // Output menu and color changes can be staged independently of
+            // the output-management protocol. Retire the old session's jobs
+            // before the new one can submit a frame.
+            const bool restoring = m_pendingOutputConfig.restoring
+                && std::any_of(m_pendingOutputConfig.heads.cbegin(), m_pendingOutputConfig.heads.cend(),
+                               [helper](const auto &head) { return head.helper == helper; });
+            if (m_session && switching && helper->extraState() && !restoring)
+                helper->rejectPendingCommit();
+        }
     }
-    if (m_pendingOutputConfig.config && m_pendingOutputConfig.protocol) {
-        m_pendingOutputConfig.protocol->sendResult(m_pendingOutputConfig.config, false);
-    }
-    auto placementInhibitor = std::move(m_pendingOutputConfig.placementInhibitor);
-    m_pendingOutputConfig = {};
     m_session = session;
-    placementInhibitor.reset();
 }
 
 void OutputManager::setScale(WOutput *target, qreal scale)
@@ -370,12 +390,17 @@ void OutputManager::setScale(WOutput *target, qreal scale)
     wlr_output_state_set_scale(extra.get(), scale);
     if (!output->setExtraState(extra))
         return;
+    auto *helper = m_renderWindow->getOutputHelper(output->screenViewport());
+    helper->scheduleCommitJob([config = QPointer<OutputConfig>(output->config()), extra](
+                                  bool ok, WOutputHelper::ExtraState committed,
+                                  const wlr_output_state *) {
+        if (ok && config && committed == extra)
+            config->setScale(committed->scale);
+    }, WOutputHelper::AfterCommitStage);
     {
         PlacementInhibitor placementInhibitor(this);
         output->applyPendingGeometry();
-        output->config()->setScale(scale);
     }
-    Q_EMIT configurationChanged();
 }
 
 void OutputManager::setOutputGroupInterface(OutputGroupManagerInterfaceV1 *interface)
@@ -540,7 +565,8 @@ bool OutputManager::mirrorStatelessState(const WOutputState &state,
     } else if (state.customModeSize.width() > 0 && state.customModeSize.height() > 0) {
         if (handle->current_mode
             || handle->width != state.customModeSize.width()
-            || handle->height != state.customModeSize.height()) {
+            || handle->height != state.customModeSize.height()
+            || (state.customModeRefresh > 0 && handle->refresh != state.customModeRefresh)) {
             wlr_output_state_set_custom_mode(extraState.get(),
                                              state.customModeSize.width(),
                                              state.customModeSize.height(),
@@ -691,7 +717,7 @@ void OutputManager::processOutputAdded(WOutput *output)
     }
 
     const OutputGroupMemberInfo newMember = memberInfoFor(outputConfig);
-    if (m_outputGroupManager && !m_pendingOutputConfig.config && m_inFlightOutputCommits == 0
+    if (m_outputGroupManager && !applyingConfiguration()
         && !newMember.uuid.isEmpty() && !newMember.groupName.isEmpty()
         && (singleOutputId.isEmpty() || outputId != singleOutputId)) {
         auto availableMembers = outputGroupMembers();
@@ -737,7 +763,7 @@ void OutputManager::processOutputAdded(WOutput *output)
     onScreenAdded(o, workspaceSurfaces());
 
     if (m_outputGroupManager) {
-        if (!m_pendingOutputConfig.config && m_inFlightOutputCommits == 0) {
+        if (!applyingConfiguration()) {
             m_outputGroupManager->notifyOutputAvailabilityChanged();
         } else {
             notifyOutputGroupsChanged();
@@ -1043,6 +1069,7 @@ void OutputManager::outputRemoved(WOutput *output)
 
     PlacementInhibitor placementInhibitor(this);
 
+    removeOutputFromConfiguration(output);
     output->removeListeners(&m_outputStateListenerOwner);
     auto index = indexOf(output);
     Q_ASSERT(index >= 0);
@@ -1162,6 +1189,24 @@ OutputManager::Mode OutputManager::mode() const
 const QList<Output *> &OutputManager::outputs() const
 {
     return m_outputs;
+}
+
+QList<WOutputState> OutputManager::committedOutputStates() const
+{
+    QList<WOutputState> states;
+    QSet<WOutput *> seen;
+    for (auto *output : m_outputs) {
+        auto *native = output->output();
+        if (!native || !native->handle() || seen.contains(native))
+            continue;
+        seen.insert(native);
+        auto state = WOutputState::fromOutput(native);
+        // Publish desktop membership separately from DPMS. A powered-off head
+        // keeps its layout and must still be described if it has a known mode.
+        state.enabled = output->isActive() && (state.mode || !state.customModeSize.isEmpty());
+        states.append(state);
+    }
+    return states;
 }
 
 Output *OutputManager::createNormalOutput(WAYLIB_SERVER_NAMESPACE::WOutput *output)
@@ -1671,31 +1716,6 @@ Output *OutputManager::outputAtCursor() const
     return m_rootContainer->primaryOutput();
 }
 
-void OutputManager::enableAllOutputs()
-{
-    for (auto *output : std::as_const(m_outputs)) {
-        if (!output || !output->output()) {
-            continue;
-        }
-
-        // Every output rejoins the desktop, so this goes through activate(): a bare
-        // enable commit would light the panel while leaving isActive() false, and
-        // every reader would keep treating the output as gone.
-        output->activate();
-        if (!output->isActive()) {
-            qCWarning(lcTlOutput) << "Failed to enable output" << output->output()->name();
-            continue;
-        }
-
-        if (auto *layout = m_rootContainer->outputLayout();
-            output->isSource()
-            && layout
-            && !layout->outputs().contains(output->output())) {
-            layout->autoAdd(output->output());
-        }
-    }
-}
-
 bool OutputManager::isOutputAvailable(const QString &uuid) const
 {
     Output *output = findOutputByUuid(uuid);
@@ -1788,12 +1808,10 @@ void OutputManager::notifyOutputGroupsChanged()
         Qt::QueuedConnection);
 }
 
-// Turns the mirror at INDEX back into a normal output. The replacement is
-// created synchronously (not deleteLater) on purpose: the mirror and its
-// replacement share one WOutputViewport, and the mirror's hardware layers stay
-// attached to it until the old object is gone, which makes waylib assert when
-// the new item re-attaches them. Disable first, so the layers are detached
-// while the mirror still owns the viewport.
+// Destroy the mirror synchronously: Output::invalidate() detaches the source's
+// layers before the new viewport attaches to the same WOutput. Keep the native
+// output running. An immediate disable/enable can block the Wayland backend
+// waiting for a configure while its unmap callback is still queued.
 Output *OutputManager::convertMirrorToNormal(int index)
 {
     if (index < 0 || index >= m_outputs.size()) {
@@ -1807,9 +1825,6 @@ Output *OutputManager::convertMirrorToNormal(int index)
 
     auto *woutput = output->output();
     const bool wasActive = output->isActive();
-    if (wasActive) {
-        output->deactivate();
-    }
 
     // Leaving the container drops the layout entry and creating the normal
     // output puts it back at an automatic position. Restore the configured one
@@ -1823,8 +1838,7 @@ Output *OutputManager::convertMirrorToNormal(int index)
 
     m_outputs.removeAt(index);
     removeFromRootContainer(output);
-    // The mirror is destroyed synchronously below; its destructor detaches every
-    // window that still points at it.
+    output->invalidate();
     delete output;
 
     Output *replacement = createNormalOutput(woutput);
@@ -1833,15 +1847,11 @@ Output *OutputManager::convertMirrorToNormal(int index)
     // output-management apply does for a disabled head: a disabled output must
     // not publish a wl_output global (layout membership drives it) nor take
     // part in the workspace geometry.
+    replacement->setActive(wasActive);
     registerOutput(replacement, wasActive);
-    // Keep the desktop membership the output had. activate() also brings the panel
-    // that deactivate() switched off back up, and a mirror that was asleep comes
-    // back awake: leaving copy mode is the user turning the screen back into a
-    // desktop head, so restoring the off state would only add a second commit
-    // whose sole effect is the panel blinking off again.
-    if (wasActive) {
-        replacement->activate();
-    }
+    if (wasActive && !replacement->isEnabled())
+        replacement->setPoweredOn(true);
+    replacement->applyPendingGeometry();
     if (hasSavedPosition) {
         if (auto *layout = m_rootContainer->outputLayout();
             layout && layout->outputs().contains(woutput)) {
@@ -1872,11 +1882,8 @@ void OutputManager::applyOutputGroups()
         m_groupsDirty = true;
         return;
     }
-    if (m_pendingOutputConfig.config || m_inFlightOutputCommits > 0) {
-        // An output configuration is being applied: its commit jobs hold the
-        // viewports of the outputs that were just converted back to normal.
-        // Rebuilding them now would destroy those helpers and lose the jobs,
-        // so re-apply once the last job finished.
+    if (applyingConfiguration()) {
+        // Keep the original viewports alive through commit and rollback.
         m_groupsDirty = true;
         return;
     }
@@ -1970,6 +1977,7 @@ void OutputManager::applyOutputGroups()
             // primaryOutputId, before removeFromRootContainer() falls back to an unrelated screen.
             setPrimaryOutput(source, /*updateDconfig=*/false);
         }
+        const bool wasActive = output->isActive();
         m_outputs.removeAt(i);
         removeFromRootContainer(output);
         // Move the windows before invalidate() clears the wrapper's surface list.
@@ -1985,8 +1993,8 @@ void OutputManager::applyOutputGroups()
         m_outputs.insert(i, replacement);
         // Mirror outputs stay out of m_outputLayout so the cursor and windows
         // cannot move into the mirrored screen's former extension region.
+        replacement->setActive(wasActive);
         registerOutput(replacement, false);
-        replacement->activate();
         output->deleteLater();
     }
 
@@ -2221,81 +2229,8 @@ void OutputManager::testOrApplyConfiguration(WOutputManagerV1 *protocol,
 {
     QList<WOutputState> states = protocol->stateListPending(config);
 
-    const auto enabledOutputCount = std::count_if(
-        states.cbegin(), states.cend(), [](const WOutputState &state) { return state.enabled; });
-    const bool allEnabledOutputsOverlap = enabledOutputCount > 1
-        && std::all_of(states.cbegin(), states.cend(), [](const WOutputState &state) {
-               return !state.enabled || (state.x == 0 && state.y == 0);
-           });
-    const auto currentlyEnabledOutputCount = std::count_if(
-        states.cbegin(), states.cend(), [this](const WOutputState &state) {
-            Output *output = outputFor(state.output);
-            return output && output->isActive();
-        });
-    const bool expandingFromSingleOutput =
-        currentlyEnabledOutputCount == 1 && enabledOutputCount > 1;
-
-    if (m_mode == Mode::Extension
-        && (allEnabledOutputsOverlap || expandingFromSingleOutput)) {
-        QList<WOutputState> restoredStates = states;
-        bool configsValid = true;
-        bool hasNonZeroPosition = false;
-
-        for (auto &state : restoredStates) {
-            if (!state.enabled) {
-                continue;
-            }
-
-            Output *output = outputFor(state.output);
-            OutputConfig *outputConfig = output ? output->config() : nullptr;
-            if (!configurationReady(outputConfig)
-                || !hasSavedOutputState(outputConfig)) {
-                configsValid = false;
-                break;
-            }
-
-            const int width = static_cast<int>(outputConfig->width());
-            const int height = static_cast<int>(outputConfig->height());
-            const int refresh = static_cast<int>(outputConfig->refresh());
-            if (width <= 0 || height <= 0 || refresh <= 0) {
-                configsValid = false;
-                break;
-            }
-
-            state.x = static_cast<int32_t>(outputConfig->x());
-            state.y = static_cast<int32_t>(outputConfig->y());
-            hasNonZeroPosition |= state.x != 0 || state.y != 0;
-            state.mode = closestOutputMode(state.output, width, height, refresh);
-            if (!state.mode) {
-                configsValid = false;
-                break;
-            }
-        }
-
-        if (configsValid && hasNonZeroPosition) {
-            states = std::move(restoredStates);
-        }
-    }
-
-    if (onlyTest) {
-        for (const auto &state : std::as_const(states)) {
-            if (!testOutputState(state)) {
-                protocol->sendTestResult(config, false);
-                return;
-            }
-        }
-        protocol->sendTestResult(config, true);
-        return;
-    }
-
-    if (m_pendingOutputConfig.config) {
-        if (m_pendingOutputConfig.protocol)
-            m_pendingOutputConfig.protocol->sendResult(m_pendingOutputConfig.config, false);
-    }
-
-    // Pre-check the whole configuration before mutating any output, so a single
-    // failure rejects the entire configuration instead of leaving outputs
-    // half-applied.
+    // Test and apply the client's actual modes and positions. Saved layouts
+    // are for startup and hotplug, not a substitute for an explicit request.
     // TODO: wlr_output_test_state() is a per-head probe and cannot catch
     // cross-head constraints (CRTC/bandwidth). Move to a backend-level atomic
     // multi-head test+commit once waylib exposes an equivalent of
@@ -2357,18 +2292,28 @@ void OutputManager::testOrApplyConfiguration(WOutputManagerV1 *protocol,
         if (resolvedStates.contains(state.output))
             continue;
         if (!testOutputState(state)) {
-            qCWarning(lcTlOutput)
-                << "Rejecting output configuration; pre-apply test failed for output"
-                << state.output->name();
+            if (!onlyTest) {
+                qCWarning(lcTlOutput)
+                    << "Rejecting output configuration; pre-apply test failed for output"
+                    << state.output->name();
+            }
             protocol->sendResult(config, false);
             return;
         }
     }
+    if (onlyTest) {
+        protocol->sendTestResult(config, true);
+        return;
+    }
 
+    if (applyingConfiguration()) {
+        protocol->sendResult(config, false);
+        return;
+    }
     m_pendingOutputConfig.config = config;
     m_pendingOutputConfig.protocol = protocol;
-    m_pendingOutputConfig.owner = m_session;
     m_pendingOutputConfig.explicitAdaptiveSyncPolicies = std::move(explicitAdaptiveSyncPolicies);
+    m_pendingOutputConfig.placementInhibitor.emplace(this);
 
     // In copy mode a mirror head follows its source and is not an independent
     // extension output: changing the source resolution or any per-head setting
@@ -2378,7 +2323,6 @@ void OutputManager::testOrApplyConfiguration(WOutputManagerV1 *protocol,
     // (stateless apply): only the fields that actually changed are committed,
     // the head never enters the layout, and a disabled mirror is turned into a
     // normal output for that one head by the group reconcile that follows.
-    QSet<WOutput *> statelessMirrors;
     if (m_mode == Mode::Copy) {
         for (const auto &state : std::as_const(states)) {
             Output *outputObject = outputFor(state.output);
@@ -2386,114 +2330,51 @@ void OutputManager::testOrApplyConfiguration(WOutputManagerV1 *protocol,
                 || !isEffectiveMirrorUuid(outputObject->uuid())) {
                 continue;
             }
-            statelessMirrors.insert(state.output);
+            m_pendingOutputConfig.statelessMirrors.insert(state.output);
         }
     }
 
-    m_pendingOutputConfig.states = states;
-    m_pendingOutputConfig.statelessMirrors = statelessMirrors;
-    m_pendingOutputConfig.pendingCommits = 0;
-    m_pendingOutputConfig.allSuccess = true;
-
-    // render(viewport, true) commits the scheduled job right away, so all jobs
-    // are registered first (see the render pass at the end of this function):
-    // a synchronous finish of the first output would otherwise answer the
-    // client while later heads still have no job, swallowing their failures.
-    QList<WOutputViewport *> viewportsToRender;
-
-    // Inhibit placement before enableAllOutputs() so intermediate layout
-    // transitions never trigger spurious restores. Construct
-    // the new guard before moving into m_pendingOutputConfig so an existing
-    // in-flight inhibitor keeps the inhibit depth >= 1 without firing early.
-    PlacementInhibitor next(this);
-    m_pendingOutputConfig.placementInhibitor = std::move(next);
-
-    if (m_initialOutputScanFinished && !m_config->singleOutputId().isEmpty()) {
-        const QString singleOutputId = m_config->singleOutputId();
-        for (const auto &state : std::as_const(states)) {
-            if (state.enabled) {
-                Output *output = outputFor(state.output);
-                if (output && !output->isActive() && output->getOutputId() != singleOutputId) {
-                    clearSingleOutputConfig();
-                    enableAllOutputs();
-                    break;
-                }
-            }
-        }
-    }
-
-    // The reconcile runs on every exit path below, so the protocol state can
-    // never claim a mirror that is not rendered anymore: a mirror head the
-    // client just disabled leaves the effective groups and is turned back into a
-    // normal output on its own.
-    const QScopeGuard reconcileOnExit([this] { notifyOutputGroupsChanged(); });
-
-    for (const auto &state : std::as_const(states)) {
-        Output *outputObject = outputFor(state.output);
-        if (!outputObject) {
-            continue;
-        }
-        if (!state.enabled && outputObject->isActive()) {
-            onScreenDisabled(outputObject, workspaceSurfaces(outputObject));
-        }
-    }
-
-    // Commit in two phases: enable first, then disable, so the layout never
-    // passes through a state where no output is enabled mid-transition.
-    QList<WOutputState> orderedStates = states;
-    std::stable_partition(orderedStates.begin(), orderedStates.end(),
+    std::stable_partition(states.begin(), states.end(),
                           [](const WOutputState &state) { return state.enabled; });
+    m_pendingOutputConfig.states = std::move(states);
+    ++m_configurationGeneration;
+    commitOutputStates(m_pendingOutputConfig.states);
+}
 
-    for (const auto &state : std::as_const(orderedStates)) {
-        const bool statelessMirror = statelessMirrors.contains(state.output);
+void OutputManager::commitOutputStates(const QList<WOutputState> &states)
+{
+    auto &pending = m_pendingOutputConfig;
+    pending.deferredDisables.clear();
+    pending.failedEnabledOutputs.clear();
+    QList<WOutputState> enabled;
+    // Finish the enables before any disable, irrespective of frame order.
+    for (const auto &state : states) {
+        if (state.enabled)
+            enabled.append(state);
+        else
+            pending.deferredDisables.append(state);
+    }
+    stageOutputConfiguration(enabled);
+}
 
+void OutputManager::stageOutputConfiguration(const QList<WOutputState> &states)
+{
+    auto &pending = m_pendingOutputConfig;
+    const auto generation = m_configurationGeneration;
+    // Disabled outputs receive no frame events. Render them explicitly, but
+    // only once every job has been registered: this can finish synchronously.
+    QList<QPointer<WOutputViewport>> viewportsToRender;
+
+    for (const auto &state : states) {
         Output *output = outputFor(state.output);
-        if (!output) {
-            continue;
-        }
-
+        const bool statelessMirror = !pending.restoring && pending.statelessMirrors.contains(state.output);
         WOutputHelper::ExtraState extraState;
-        if (statelessMirror) {
-            // A mirror that stays a mirror: commit only the fields the client
-            // actually changed (mode/scale/transform/adaptive-sync), so the
-            // head keeps rendering the source without leaving copy mode.
-            if (!mirrorStatelessState(state, extraState)) {
-                // Nothing actually changed for this mirror head: no commit
-                // needed (also covers a mirror whose handle is already gone).
-                continue;
-            }
-        }
+        if (statelessMirror && !mirrorStatelessState(state, extraState))
+            continue;
 
-        WOutputViewport *viewport = ownOutputViewport(state.output);
-        if (!viewport) {
-            answerPendingConfiguration(false);
-            return;
-        }
-
-        WOutputRenderWindow *renderWindow = viewport->outputRenderWindow();
-        if (!renderWindow) {
-            qCWarning(lcTlCore) << "No renderWindow for output" << state.output->name();
-            answerPendingConfiguration(false);
-            return;
-        }
-
-        if (state.enabled && !statelessMirror) {
-            auto *layout = m_rootContainer->outputLayout();
-            if (!layout || !m_rootContainer->outputs().contains(output)) {
-                qCWarning(lcTlCore)
-                    << "Cannot apply enabled output configuration; output is not in root container"
-                    << state.output->name();
-                answerPendingConfiguration(false);
-                return;
-            }
-        }
-
-        auto outputHelper = renderWindow->getOutputHelper(viewport);
-        if (!outputHelper) {
-            qCWarning(lcTlCore) << "No output helper for viewport" << viewport;
-            answerPendingConfiguration(false);
-            return;
-        }
+        auto *viewport = output ? ownOutputViewport(state.output) : nullptr;
+        auto *renderWindow = viewport ? viewport->outputRenderWindow() : nullptr;
+        auto *outputHelper = renderWindow ? renderWindow->getOutputHelper(viewport) : nullptr;
 
         if (!statelessMirror) {
             wlr_output_state_set_enabled(extraState.get(), state.enabled);
@@ -2507,225 +2388,295 @@ void OutputManager::testOrApplyConfiguration(WOutputManagerV1 *protocol,
                         state.customModeSize.height(),
                         state.customModeRefresh);
                 }
-                wlr_output_state_set_scale(extraState.get(), state.scale);
-                // The transform is committed by the rotation animation at its
-                // halfway point, together with the viewport rotation.
                 wlr_output_state_set_adaptive_sync_enabled(
                     extraState.get(), state.adaptiveSyncEnabled);
             }
-        }
-
-        if (!outputHelper->setExtraState(extraState)) {
-            qCWarning(lcTlCore) << "Failed to set extra state for output"
-                                << state.output->name();
-            answerPendingConfiguration(false);
-            return;
-        }
-
-        if (!statelessMirror) {
-            if (state.enabled) {
-                // Resize the QML item/viewport now; the rotation animation
-                // stages the transform and rotates the viewport at its halfway
-                // point (or applies both at once when animations are off).
-                output->applyPendingGeometry(false);
-                output->rotationOutput(state.transform);
-            } else {
-                output->applyPendingGeometry();
+            if (state.enabled || pending.restoring) {
+                wlr_output_state_set_scale(extraState.get(), state.scale);
+                wlr_output_state_set_transform(extraState.get(),
+                                               static_cast<wl_output_transform>(state.transform));
             }
+        }
+
+        if (!outputHelper || !outputHelper->setExtraState(extraState)) {
+            qCWarning(lcTlOutput) << "Could not stage configuration for output" << state.output->name();
+            pending.allSuccess = false;
+            if (!pending.restoring) {
+                restoreCommittedOutputs();
+                return;
+            }
+            continue;
+        }
+
+        const auto index = pending.heads.size();
+        pending.heads.append({state.output, outputHelper, WOutputState::fromOutput(state.output),
+                              extraState});
+        if (state.enabled && !statelessMirror && !pending.restoring) {
+            // The frame commits the transform together with mode and scale.
+            output->applyPendingGeometry(false);
+            output->rotationOutput(state.transform, false);
         } else {
-            // Resize the QML item/viewport to the staged mode/scale/transform
-            // without the rotation animation (a mirror has no rotation
-            // animation; its transform is a panel orientation applied at
-            // once). Besides keeping the frame that commits the new state at
-            // the right size, this records the new mapping in the Output,
-            // which the placement tracker relies on to decide whether restore
-            // rects must migrate.
             output->applyPendingGeometry();
         }
 
-        auto pendingConfig = m_pendingOutputConfig.config;
-        const auto generation = m_sessionGeneration;
-        const bool enabled = state.enabled;
-        const QPoint outputPosition(state.x, state.y);
         outputHelper->scheduleCommitJob(
-            [self = QPointer<OutputManager>(this),
-             pendingConfig,
-             generation,
-             extraState,
-             renderWindow,
-             viewport,
-             output = QPointer<WOutput>(state.output),
-             outputPosition,
-             enabled,
-             statelessMirror](bool success, WOutputHelper::ExtraState committedExtraState,
-                               const wlr_output_state *) {
-                if (self) {
-                    self->handleOutputCommit(success,
-                                             committedExtraState,
-                                             pendingConfig,
-                                             generation,
-                                             extraState,
-                                             renderWindow,
-                                             viewport,
-                                             output,
-                                             outputPosition,
-                                             enabled,
-                                             statelessMirror);
-                }
+            [self = QPointer<OutputManager>(this), generation, index](
+                bool success, WOutputHelper::ExtraState committedState,
+                const wlr_output_state *) {
+                if (self)
+                    self->handleOutputCommit(generation, index, success, committedState);
             },
             WOutputHelper::AfterCommitStage);
-        m_pendingOutputConfig.pendingCommits++;
-        m_inFlightOutputCommits++;
+        ++pending.pendingCommits;
         renderWindow->scheduleFrame(viewport);
 
-        if (state.enabled && !state.output->isEnabled()) {
+        if (!state.output->isEnabled()) {
             viewportsToRender.append(viewport);
         }
     }
 
-    for (auto *viewport : std::as_const(viewportsToRender)) {
-        if (auto *renderWindow = viewport->outputRenderWindow()) {
+    if (pending.pendingCommits == 0) {
+        finishOutputConfiguration();
+        return;
+    }
+    for (const auto &viewport : std::as_const(viewportsToRender)) {
+        if (generation != m_configurationGeneration || !applyingConfiguration())
+            return;
+        if (auto *renderWindow = viewport ? viewport->outputRenderWindow() : nullptr) {
             renderWindow->render(viewport, true);
         }
     }
+}
 
-    if (m_pendingOutputConfig.config == config && m_pendingOutputConfig.pendingCommits == 0) {
-        // Nothing was scheduled (empty configuration or no matching output), so
-        // no commit callback will ever finish this apply.
-        answerPendingConfiguration(true);
+void OutputManager::clearStagedOutputStates()
+{
+    ++m_configurationGeneration;
+    auto &pending = m_pendingOutputConfig;
+    pending.pendingCommits = 0;
+    for (const auto &head : std::as_const(pending.heads)) {
+        if (head.helper && head.helper->extraState() == head.staged)
+            head.helper->rejectPendingCommit();
+        if (auto *output = head.output ? outputFor(head.output) : nullptr) {
+            if (output->rotationOutputHandler().isCallable())
+                output->rotationOutput(head.output->orientation(), false);
+            output->applyPendingGeometry();
+        }
     }
 }
 
-void OutputManager::onOutputCommitFinished(wlr_output_configuration_v1 *config,
-                                           bool success)
+void OutputManager::cancelPendingConfiguration()
 {
-    if (!config || config != m_pendingOutputConfig.config || m_pendingOutputConfig.owner != m_session) {
+    clearStagedOutputStates();
+    m_pendingOutputConfig.allSuccess = false;
+    scheduleOutputConfigurationFinish();
+}
+
+void OutputManager::restoreCommittedOutputs()
+{
+    auto &pending = m_pendingOutputConfig;
+    clearStagedOutputStates();
+    QList<WOutputState> restore;
+    for (const auto &head : std::as_const(pending.heads)) {
+        if (head.committed && head.output)
+            restore.append(head.previous);
+    }
+    pending.heads.clear();
+    pending.restoring = true;
+    pending.allSuccess = true;
+    pending.states = restore;
+
+    // Restore a previously disabled head's mode while it is still enabled:
+    // wlroots does not accept a new mode together with a disable.
+    for (const auto &state : std::as_const(pending.states)) {
+        const auto *native = state.output->handle();
+        if (!state.enabled && native->enabled
+            && (state.mode || !state.customModeSize.isEmpty())
+            && (state.mode != native->current_mode
+                || state.customModeSize != QSize(native->width, native->height)
+                || state.customModeRefresh != native->refresh
+                || state.adaptiveSyncEnabled
+                    != (native->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED))) {
+            auto enabled = state;
+            enabled.enabled = true;
+            restore.append(enabled);
+        }
+    }
+    commitOutputStates(restore);
+}
+
+void OutputManager::scheduleOutputConfigurationFinish()
+{
+    // Finishing can rebuild a viewport or start another commit. Do it after
+    // the callback for the frame that just committed the last head.
+    QMetaObject::invokeMethod(this, [this, generation = m_configurationGeneration] {
+        if (generation == m_configurationGeneration && applyingConfiguration())
+            finishOutputConfiguration();
+    }, Qt::QueuedConnection);
+}
+
+void OutputManager::finishOutputConfiguration()
+{
+    const auto &pending = m_pendingOutputConfig;
+    if (!pending.allSuccess && !pending.restoring) {
+        // A head can pass the per-head probe and still be rejected when the
+        // real multi-head commit reaches the backend (for example a VRR
+        // constraint involving another CRTC). Retry the same requested modes,
+        // scales, transforms and positions once with adaptive sync disabled
+        // instead of discarding the whole layout.
+        const auto isVulkanDrm = [](WOutput *output) {
+            return output && output->handle()
+                && WRenderHelper::getGraphicsApi() == QSGRendererInterface::Vulkan
+                && wlr_output_is_drm(output->handle());
+        };
+        const bool failedVulkanDrm =
+            std::any_of(pending.failedEnabledOutputs.cbegin(),
+                        pending.failedEnabledOutputs.cend(),
+                        isVulkanDrm);
+        QList<WOutputState> retryStates = pending.states;
+        QList<OutputSyncPolicy::RetryHead> retryHeads;
+        if (failedVulkanDrm) {
+            retryHeads.reserve(retryStates.size());
+            for (const auto &state : std::as_const(retryStates)) {
+                const bool vulkanDrm = isVulkanDrm(state.output);
+                retryHeads.append({
+                    vulkanDrm && state.enabled,
+                    vulkanDrm && state.enabled && state.adaptiveSyncEnabled,
+                    vulkanDrm && state.enabled
+                        && pending.failedEnabledOutputs.contains(state.output),
+                });
+            }
+        }
+        if (!retryHeads.isEmpty() && OutputSyncPolicy::disableAdaptiveSyncForRetry(retryHeads)) {
+            for (qsizetype i = 0; i < retryStates.size(); ++i) {
+                if (isVulkanDrm(retryStates[i].output))
+                    retryStates[i].adaptiveSyncEnabled = retryHeads.at(i).adaptiveSync;
+            }
+            qCWarning(lcTlOutput)
+                << "Output configuration commit failed with adaptive sync enabled"
+                << "- retrying with the same layout and adaptive sync disabled";
+            clearStagedOutputStates();
+            auto &mutablePending = m_pendingOutputConfig;
+            mutablePending.heads.clear();
+            mutablePending.deferredDisables.clear();
+            mutablePending.pendingCommits = 0;
+            mutablePending.allSuccess = true;
+            mutablePending.states = std::move(retryStates);
+            commitOutputStates(mutablePending.states);
+            return;
+        }
+        restoreCommittedOutputs();
         return;
     }
-
-    if (!success) {
-        m_pendingOutputConfig.allSuccess = false;
-    }
-
-    m_pendingOutputConfig.pendingCommits--;
-    if (m_pendingOutputConfig.pendingCommits != 0) {
+    if (!pending.deferredDisables.isEmpty()) {
+        const auto disables = std::exchange(m_pendingOutputConfig.deferredDisables, {});
+        stageOutputConfiguration(disables);
         return;
     }
-
-    answerPendingConfiguration(m_pendingOutputConfig.allSuccess);
+    if (!pending.allSuccess) {
+        clearStagedOutputStates();
+        QList<WOutputState> actual;
+        for (auto state : pending.states) {
+            if (state.enabled == state.output->isEnabled())
+                continue;
+            state.enabled = state.output->isEnabled();
+            actual.append(state);
+        }
+        // A failed rollback can leave a head lit or dark. Publish the actual
+        // desktop membership without saving the rejected configuration.
+        std::stable_partition(actual.begin(), actual.end(),
+                              [](const WOutputState &state) { return state.enabled; });
+        updateOutputLayout(actual);
+    }
+    answerPendingConfiguration(!pending.restoring && pending.allSuccess);
 }
 
 void OutputManager::handleOutputCommit(
-    bool success,
-    WAYLIB_SERVER_NAMESPACE::WOutputHelper::ExtraState committedState,
-    wlr_output_configuration_v1 *pendingConfig,
     quint64 generation,
-    WAYLIB_SERVER_NAMESPACE::WOutputHelper::ExtraState extraState,
-    WAYLIB_SERVER_NAMESPACE::WOutputRenderWindow *renderWindow,
-    WAYLIB_SERVER_NAMESPACE::WOutputViewport *viewport,
-    QPointer<WAYLIB_SERVER_NAMESPACE::WOutput> output,
-    QPoint outputPosition,
-    bool enabled,
-    bool statelessMirror)
+    qsizetype index,
+    bool success,
+    WOutputHelper::ExtraState committedState)
 {
-    const bool currentRequest = m_sessionGeneration == generation
-        && m_pendingOutputConfig.config == pendingConfig
-        && m_pendingOutputConfig.owner == m_session;
-    // Hardware commits still finish when their requesting Session
-    // changes; always retire the shared output-group bookkeeping.
-    const bool lastInFlight = (--m_inFlightOutputCommits <= 0);
-    if (committedState == extraState) {
-        if (success && output) {
-            // A mirror must not enter the layout while copy mode is still
-            // active: adding it would transiently publish a wl_output global
-            // and let clients race requests against the global's destruction
-            // when the copy group is restored. The membership is evaluated on
-            // demand, not gated on the pending configuration still being the
-            // current one, because a hardware commit can finish after its
-            // request has already been superseded. A stateless mirror commit
-            // also never changes layout membership, so it is skipped entirely.
-            bool isTransientMirror = statelessMirror;
-            if (!isTransientMirror) {
-                if (auto *outputObject = outputFor(output))
-                    isTransientMirror = isEffectiveMirrorUuid(outputObject->uuid());
-            }
-            // This is where desktop membership follows the protocol: a head the
-            // client disabled leaves it, a head it enabled enters it. Done before
-            // the layout updates below, so they see the new membership.
-            //
-            // Only a committed enabled bit may move it: a stateless mirror commit
-            // can carry just mode/scale/transform, and the request's enabled value
-            // is not the hardware's then. Reading the committed state instead of
-            // the captured request also means a superseded apply cannot write a
-            // stale value: WOutputHelper::commit() drains its after-commit jobs
-            // inside the commit that produced committedState, so the state checked
-            // above is the newest one to reach the hardware.
-            if (committedState->committed & WLR_OUTPUT_STATE_ENABLED) {
-                if (auto *outputObject = outputFor(output))
-                    outputObject->setActive(committedState->enabled);
-            }
-            auto *layout = m_rootContainer->outputLayout();
-            if (layout && enabled && !isTransientMirror
-                && !layout->outputs().contains(output)) {
-                layout->add(output, outputPosition);
-            } else if (layout && enabled && !isTransientMirror
-                       && layout->outputs().contains(output)) {
-                layout->move(output, outputPosition);
-            } else if (layout && !enabled
-                       && layout->outputs().contains(output)) {
-                layout->remove(output);
-            }
-        }
-        if (!success && output) {
-            // The staged state was dropped, so the geometry applied before the
-            // commit no longer matches the output. extraState is already
-            // cleared here, so this reads the committed values. A mode-only
-            // mirror staged its geometry too (without rotating the viewport),
-            // so it needs the same resync.
-            if (auto *outputObject = outputFor(output))
-                outputObject->applyPendingGeometry();
-        }
-        if (currentRequest)
-            onOutputCommitFinished(pendingConfig, success);
-        if (success && committedState) {
-            const bool wasStateOnlyCommit =
-                (committedState->committed
-                 & (WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_SCALE
-                    | WLR_OUTPUT_STATE_TRANSFORM | WLR_OUTPUT_STATE_ENABLED))
-                && !(committedState->committed & WLR_OUTPUT_STATE_BUFFER);
-            const bool isDisable =
-                (committedState->committed & WLR_OUTPUT_STATE_ENABLED)
-                && !committedState->enabled;
-            if (wasStateOnlyCommit && !isDisable) {
-                renderWindow->scheduleFrame(viewport);
-            }
-        }
-    } else {
-        qCWarning(lcTlCore)
-            << "Commit callback received unexpected state pointer!"
-            << "Expected:" << extraState.get()
-            << "Got:" << committedState.get();
-        if (currentRequest)
-            onOutputCommitFinished(pendingConfig, false);
-    }
+    if (generation != m_configurationGeneration || !applyingConfiguration())
+        return;
 
-    if (lastInFlight && m_groupsDirty) {
-        // Recompute instead of applying the cached effective state:
-        // the commit that just finished may have changed whether an
-        // output is available (e.g. the client disabled a mirror
-        // through wlr-output-management).
-        m_groupsDirty = false;
-        notifyOutputGroupsChanged();
+    auto &pending = m_pendingOutputConfig;
+    auto &head = pending.heads[index];
+    if (head.finished)
+        return;
+    head.finished = true;
+    head.committed = success && head.output && committedState == head.staged;
+    if (!head.committed) {
+        pending.allSuccess = false;
+        if (head.output && head.staged
+            && (head.staged->committed & WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED)) {
+            pending.failedEnabledOutputs.insert(head.output);
+        }
+        if (pending.restoring && head.output)
+            qCWarning(lcTlOutput) << "Could not restore output" << head.output->name();
+    } else if (head.output->isEnabled() && head.helper) {
+        head.helper->scheduleFrame();
+    }
+    if (--pending.pendingCommits == 0)
+        scheduleOutputConfigurationFinish();
+}
+
+void OutputManager::removeOutputFromConfiguration(WOutput *output)
+{
+    auto &pending = m_pendingOutputConfig;
+    const auto forOutput = [output](const WOutputState &state) { return state.output == output; };
+    if (!pending.states.removeIf(forOutput))
+        return;
+    pending.deferredDisables.removeIf(forOutput);
+    pending.statelessMirrors.remove(output);
+    pending.explicitAdaptiveSyncPolicies.remove(output);
+    pending.failedEnabledOutputs.remove(output);
+    pending.allSuccess = false;
+
+    for (qsizetype index = 0; index < pending.heads.size(); ++index) {
+        auto &head = pending.heads[index];
+        if (head.output != output)
+            continue;
+        head.output = nullptr;
+        head.committed = false;
+        if (pending.restoring)
+            handleOutputCommit(m_configurationGeneration, index, false, nullptr);
+    }
+    if (!pending.restoring)
+        cancelPendingConfiguration();
+}
+
+void OutputManager::updateOutputLayout(const QList<WOutputState> &states)
+{
+    auto *layout = m_rootContainer->outputLayout();
+    for (const auto &state : states) {
+        auto *output = outputFor(state.output);
+        if (!output)
+            continue;
+        if (!state.enabled && output->isActive() && output->isSource())
+            onScreenDisabled(output, workspaceSurfaces(output));
+
+        if (state.enabled && state.output->isEnabled())
+            state.output->setProperty("_Enabled", true);
+        output->setActive(state.enabled);
+        const bool listed = layout->outputs().contains(state.output);
+        if (state.enabled && output->isSource() && !isEffectiveMirrorUuid(output->uuid())) {
+            if (listed)
+                layout->move(state.output, {state.x, state.y});
+            else
+                layout->add(state.output, {state.x, state.y});
+        } else if (listed) {
+            layout->remove(state.output);
+        }
     }
 }
 
 void OutputManager::answerPendingConfiguration(bool ok)
 {
-    if (!m_pendingOutputConfig.config) {
+    if (!applyingConfiguration())
         return;
-    }
-
     if (ok) {
+        // Move windows and publish positions only when all heads succeeded.
+        updateOutputLayout(m_pendingOutputConfig.states);
         storeSingleOutputConfig();
 
         const auto enabledOutputCount = std::count_if(
@@ -2738,13 +2689,12 @@ void OutputManager::answerPendingConfiguration(bool ok)
             if (!output || !output->output()) {
                 continue;
             }
-            if (state.enabled) {
+            const bool statelessMirror = m_pendingOutputConfig.statelessMirrors.contains(state.output);
+            if (state.enabled && !statelessMirror) {
                 onScreenEnabled(output);
             }
 
             auto *outputConfig = output->config();
-            const bool statelessMirror =
-                m_pendingOutputConfig.statelessMirrors.contains(state.output);
             const bool preservePosition = state.enabled && enabledOutputCount == 1;
             if (!state.enabled || !outputConfig) {
                 continue;
@@ -2788,17 +2738,19 @@ void OutputManager::answerPendingConfiguration(bool ok)
         }
     }
 
-    if (m_pendingOutputConfig.protocol)
+    // A client can configure just one mirror, even without changing it.
+    // Publishing that subset would retire the other heads until refresh().
+    if (m_pendingOutputConfig.protocol && m_pendingOutputConfig.config)
         m_pendingOutputConfig.protocol->sendResult(m_pendingOutputConfig.config,
                                                    ok,
-                                                   m_pendingOutputConfig.states);
+                                                   ok ? committedOutputStates() : QList<WOutputState>{});
     auto placementInhibitor = std::move(m_pendingOutputConfig.placementInhibitor);
     m_pendingOutputConfig = {};
     placementInhibitor.reset();
     Q_EMIT configurationChanged();
 
-    // Even a failed apply may have disabled outputs while copy mode was already
-    // torn down; re-applying the groups keeps the reported state truthful.
+    // Reconcile membership once the final enabled states are known.
+    m_groupsDirty = false;
     notifyOutputGroupsChanged();
 }
 

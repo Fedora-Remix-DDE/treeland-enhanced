@@ -77,6 +77,10 @@ public:
     // finishes the primary output is only the first one reported, not the
     // configured one.
     bool initialOutputScanFinished() const { return m_initialOutputScanFinished; }
+    bool applyingConfiguration() const
+    {
+        return m_pendingOutputConfig.placementInhibitor.has_value();
+    }
     void setBackend(WAYLIB_SERVER_NAMESPACE::WBackend *backend);
     void setOutputGroupInterface(OutputGroupManagerInterfaceV1 *interface);
     void setGammaControlManager(wlr_gamma_control_manager_v1 *manager);
@@ -91,6 +95,7 @@ public:
     Output *outputAtCursor() const;
     void setPrimaryOutput(Output *output, bool updateDconfig = false);
     const QList<Output *> &outputs() const;
+    QList<WAYLIB_SERVER_NAMESPACE::WOutputState> committedOutputStates() const;
     void requestAdditionalOutputs();
     void applyMode(Mode mode);
     void wakePoweredOffOutputs();
@@ -154,9 +159,8 @@ private:
     OutputGroupMemberInfo memberInfoFor(OutputConfig *config) const;
     void updateModeFromGroups(const QList<OutputGroupRuntime> &groups);
     // True when uuid is claimed as a mirror by any effective output group right
-    // now. Evaluated on demand (not from the pending-config snapshot) so the
-    // check stays correct even if the pending configuration was replaced while
-    // a hardware commit was still in flight.
+    // now. Check again at publication because availability can change while
+    // a hardware commit is still in flight.
     bool isEffectiveMirrorUuid(const QString &uuid) const;
     // Stages into extraState only the fields the submitted state actually
     // changes on a mirror head: mode/scale/transform/adaptive-sync, or the
@@ -190,22 +194,21 @@ private:
     void restoreOutputConfig(WAYLIB_SERVER_NAMESPACE::WOutput *output,
                              Output *outputObject);
     void restoreExtensionOutput(Output *outputObject);
-    void handleOutputCommit(bool success,
-                            WAYLIB_SERVER_NAMESPACE::WOutputHelper::ExtraState committedState,
-                            wlr_output_configuration_v1 *pendingConfig,
-                            quint64 generation,
-                            WAYLIB_SERVER_NAMESPACE::WOutputHelper::ExtraState extraState,
-                            WAYLIB_SERVER_NAMESPACE::WOutputRenderWindow *renderWindow,
-                            WAYLIB_SERVER_NAMESPACE::WOutputViewport *viewport,
-                            QPointer<WAYLIB_SERVER_NAMESPACE::WOutput> output,
-                            QPoint outputPosition,
-                            bool enabled,
-                            bool statelessMirror = false);
+    void commitOutputStates(const QList<WAYLIB_SERVER_NAMESPACE::WOutputState> &states);
+    void stageOutputConfiguration(const QList<WAYLIB_SERVER_NAMESPACE::WOutputState> &states);
+    void clearStagedOutputStates();
+    void cancelPendingConfiguration();
+    void restoreCommittedOutputs();
+    void scheduleOutputConfigurationFinish();
+    void finishOutputConfiguration();
+    void handleOutputCommit(quint64 generation, qsizetype index, bool success,
+                            WAYLIB_SERVER_NAMESPACE::WOutputHelper::ExtraState committedState);
+    void removeOutputFromConfiguration(WAYLIB_SERVER_NAMESPACE::WOutput *output);
+    void updateOutputLayout(const QList<WAYLIB_SERVER_NAMESPACE::WOutputState> &states);
     int indexOf(WAYLIB_SERVER_NAMESPACE::WOutput *output) const;
     Output *findOutputByName(const QString &name) const;
     Output *findOutputById(const QString &id) const;
     void allowNonDrmOutputAutoChangeMode(WAYLIB_SERVER_NAMESPACE::WOutput *output);
-    void enableAllOutputs();
     void restoreExtensionModeFromConfig();
     void finishInitialOutputScanIfReady();
     Output *findFirstAvailableOutput(Output *excludeOutput) const;
@@ -215,7 +218,7 @@ private:
     RootSurfaceContainer *m_rootContainer = nullptr;
     TreelandConfig *const m_config;
     QPointer<Session> m_session;
-    quint64 m_sessionGeneration = 0;
+    quint64 m_configurationGeneration = 0;
     WAYLIB_SERVER_NAMESPACE::WOutputRenderWindow *m_renderWindow = nullptr;
     WAYLIB_SERVER_NAMESPACE::WBackend *m_backend = nullptr;
     WAYLIB_SERVER_NAMESPACE::WXdgOutputManager *m_xwaylandOutputManager = nullptr;
@@ -231,7 +234,6 @@ private:
     // A group re-apply was requested while an output-management apply was in
     // flight; it runs once the last commit job finished.
     bool m_groupsDirty = false;
-    int m_inFlightOutputCommits = 0;
     // Synchronous view of the output group membership. The generated DConfig
     // wrappers update their cached value immediately on a setter, but the
     // worker thread echoes the stored value back with a queued call that can
@@ -267,10 +269,18 @@ private:
 
     struct PendingOutputConfig
     {
+        struct Head {
+            QPointer<WAYLIB_SERVER_NAMESPACE::WOutput> output;
+            QPointer<WAYLIB_SERVER_NAMESPACE::WOutputHelper> helper;
+            WAYLIB_SERVER_NAMESPACE::WOutputState previous;
+            WAYLIB_SERVER_NAMESPACE::WOutputHelper::ExtraState staged;
+            bool finished = false;
+            bool committed = false;
+        };
         wlr_output_configuration_v1 *config = nullptr;
         QPointer<WAYLIB_SERVER_NAMESPACE::WOutputManagerV1> protocol;
-        QPointer<Session> owner;
         QList<WAYLIB_SERVER_NAMESPACE::WOutputState> states;
+        QList<WAYLIB_SERVER_NAMESPACE::WOutputState> deferredDisables;
         // Mirror heads whose per-head settings are applied in place while copy
         // mode stays active (stateless apply); their persisted config is
         // rewritten (new mode/scale/transform/adaptive-sync) but the position
@@ -281,14 +291,16 @@ private:
         // only after the whole transaction commits.
         QHash<WAYLIB_SERVER_NAMESPACE::WOutput *, OutputSyncPolicy::Policy>
             explicitAdaptiveSyncPolicies;
+        // Enabled heads whose staged commit failed during the current attempt.
+        QSet<WAYLIB_SERVER_NAMESPACE::WOutput *> failedEnabledOutputs;
+        QList<Head> heads;
         int pendingCommits = 0;
         bool allSuccess = true;
+        bool restoring = false;
         std::optional<PlacementInhibitor> placementInhibitor;
     };
     PendingOutputConfig m_pendingOutputConfig;
 
-    void onOutputCommitFinished(wlr_output_configuration_v1 *config, bool success);
-    // The single exit of an apply: answers the client and stores the applied
-    // state. Every path that ends a pending configuration goes through here.
+    // Publish the completed transaction and persist only successful changes.
     void answerPendingConfiguration(bool ok);
 };

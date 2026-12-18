@@ -13,6 +13,7 @@
 #include <QScopeGuard>
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include <qwayland-server-treeland-output-group-manager-unstable-v1.h>
@@ -647,10 +648,20 @@ void OutputGroupManagerInterfaceV1Private::commitGroup(OutputGroupInterfaceV1Pri
     // the host and update the snapshot, so later requests in the same batch
     // observe the earlier ones.
     QHash<QString, OutputGroupMemberInfo> membersByUuid;
+    qlonglong lastJoinTime = QDateTime::currentMSecsSinceEpoch() - 1;
     const auto members = host->outputGroupMembers();
     for (const auto &member : members) {
         membersByUuid.insert(member.uuid, member);
+        if (member.groupName == name)
+            lastJoinTime = std::max(lastJoinTime, member.joinTime);
     }
+    // Persist the request order even when a whole commit is processed in one
+    // millisecond or the clock moves behind a previous member's join time.
+    auto nextJoinTime = [&lastJoinTime] {
+        if (lastJoinTime < std::numeric_limits<qlonglong>::max())
+            ++lastJoinTime;
+        return lastJoinTime;
+    };
     auto writeMembership = [this, &membersByUuid](const QString &uuid,
                                                   const QString &groupName,
                                                   qlonglong joinTime,
@@ -707,7 +718,7 @@ void OutputGroupManagerInterfaceV1Private::commitGroup(OutputGroupInterfaceV1Pri
             const bool joinsGroup = memberIt->groupName.isEmpty();
             writeMembership(request.uuid,
                             name,
-                            joinsGroup ? now : memberIt->joinTime,
+                            joinsGroup ? nextJoinTime() : memberIt->joinTime,
                             sourceTime);
             break;
         }
@@ -729,10 +740,7 @@ void OutputGroupManagerInterfaceV1Private::commitGroup(OutputGroupInterfaceV1Pri
                                     request.uuid);
                 break;
             }
-            writeMembership(request.uuid,
-                            name,
-                            QDateTime::currentMSecsSinceEpoch(),
-                            0);
+            writeMembership(request.uuid, name, nextJoinTime(), 0);
             break;
         }
         case PendingRequest::RemoveOutput: {
@@ -950,9 +958,10 @@ QString OutputGroupManagerInterfaceV1::createGroup(const QString &sourceUuid,
     const QString name = d->nextGroupName();
 
     const qlonglong now = QDateTime::currentMSecsSinceEpoch();
+    qlonglong joinTime = now;
     d->host->writeOutputGroupMembership(sourceUuid, name, now, now);
     for (const auto &uuid : std::as_const(acceptedMirrors)) {
-        d->host->writeOutputGroupMembership(uuid, name, now, 0);
+        d->host->writeOutputGroupMembership(uuid, name, ++joinTime, 0);
     }
 
     d->groupNames.append(name);
