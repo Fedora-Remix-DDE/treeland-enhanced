@@ -34,6 +34,7 @@
 #include <woutput.h>
 #include "core/rootsurfacecontainer.h"
 #include "surface/surfacewrapper.h"
+#include "treelandconfig.hpp"
 
 #include <DConfig>
 
@@ -54,6 +55,13 @@ int previewRequests = 0;
 int foreignPreviewSurfaces = 0;
 QPointer<WSocket> backgroundSocket;
 wlr_pointer testPointer;
+bool splashConfigReady = false;
+
+void enablePrelaunchSplash(WaylandServer *server)
+{
+    server->globalConfig()->setEnablePrelaunchSplash(true);
+    splashConfigReady = true;
+}
 
 bool hasStoredSize(AppUserConfig *config, const QSize &expected)
 {
@@ -92,6 +100,19 @@ void protocol_test_setup(WaylandServer *server)
 {
     for (int i = server->backend()->outputList().size(); i < 3; ++i)
         add_headless_output(server->backend(), false);
+
+    // The suite creates real prelaunch splashes; enable the feature explicitly
+    // instead of depending on the system default, which is off.
+    auto *globalConfig = server->globalConfig();
+    if (globalConfig->isInitializeSucceeded()) {
+        enablePrelaunchSplash(server);
+    } else {
+        QObject::connect(globalConfig,
+                         &TreelandConfig::configInitializeSucceed,
+                         server,
+                         [server](auto *) { enablePrelaunchSplash(server); });
+    }
+
     sessionA = server->sessionManager()->globalSession();
     const auto *account = getpwuid(getuid());
     if (account && sessionA && sessionA->username() == QString::fromLocal8Bit(account->pw_name))
@@ -129,7 +150,7 @@ extern "C" bool protocol_test_ready(WaylandServer *server)
 {
     if (!sessionA || !sessionB)
         return true; // The C client reports the missing-account skip.
-    if (server->rootSurfaceContainer()->outputs().size() != 3)
+    if (!splashConfigReady || server->rootSurfaceContainer()->outputs().size() != 3)
         return false;
     auto *manager = DConfigManager::instance();
     const auto appId = QStringLiteral("org.deepin.session-launch-test");
