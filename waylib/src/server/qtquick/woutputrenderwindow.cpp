@@ -200,6 +200,7 @@ public:
     inline void init() {
         // TODO: pre update scale after WOutputHelper::setScale
         QObject::connect(outputViewport()->output(), &WOutput::scaleChanged, this, &OutputHelper::updateSceneDPR);
+        QObject::connect(outputViewport()->output(), &WOutput::enabledChanged, this, &OutputHelper::updateSceneDPR);
         if (WRenderHelper::isVulkanRenderer(output()->renderer))
             m_present.init(&output()->events.present, this, &OutputHelper::present);
         updateHighlightItem();
@@ -1805,8 +1806,11 @@ void WOutputRenderWindowPrivate::init(OutputHelper *helper)
 {
     QMetaObject::invokeMethod(helper, &WOutputHelper::scheduleFrame, Qt::QueuedConnection);
     helper->init();
-    QObject::connect(helper->outputViewport(), &WOutputViewport::dependsChanged, helper, [this] {
+    QObject::connect(helper->outputViewport(), &WOutputViewport::dependsChanged, helper, [this, helper] {
         sortOutputs();
+        updateSceneDPR();
+        helper->markFullDamage();
+        helper->update();
     });
 
     for (auto layer : std::as_const(layers)) {
@@ -1897,15 +1901,31 @@ void WOutputRenderWindowPrivate::updateSceneDPR()
         return;
     }
 
-    qreal maxDPR = 0.0;
-
+    qreal maxDPR = 1.0;
     for (auto o : std::as_const(outputs)) {
-        if (o->outputViewport()->output()->scale() > maxDPR)
-            maxDPR = o->outputViewport()->output()->scale();
+        // A mirror samples its producer's texture at its own panel DPR.
+        // It must not rescale the desktop or the X11 coordinate space.
+        const auto *viewport = o->outputViewport();
+        const auto *output = viewport->output();
+        if (output && (output->isEnabled() || output->layout()) && viewport->depends().isEmpty())
+            maxDPR = qMax(maxDPR, qreal(output->scale()));
     }
+    if (qFuzzyCompare(maxDPR, platformWindow->devicePixelRatio()))
+        return;
 
     setSceneDevicePixelRatio(maxDPR);
     Q_EMIT q->effectiveDevicePixelRatioChanged(maxDPR);
+    // The change can arrive inside commit(), before resetState() clears
+    // the dirty bit. Refresh shared glyph/texture resources on the next sync.
+    for (auto *helper : std::as_const(outputs)) {
+        if (helper->willBeEnabled())
+            QMetaObject::invokeMethod(helper, [helper] {
+                if (helper->output()) {
+                    helper->markFullDamage();
+                    helper->update();
+                }
+            }, Qt::QueuedConnection);
+    }
 }
 
 void WOutputRenderWindowPrivate::sortOutputs()

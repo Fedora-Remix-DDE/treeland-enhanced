@@ -551,7 +551,8 @@ void Output::rotationOutput(WOutput::Transform transform)
     }
 
     setViewportRotation(transform);
-    setTransform(transform);
+    if (auto *native = output(); native && native->orientation() != transform)
+        setTransform(transform);
 }
 
 void Output::applyPendingGeometry(bool rotateViewport)
@@ -593,8 +594,27 @@ bool Output::setExtraState(WOutputHelper::ExtraState state)
 {
     auto *window = m_outputViewport ? m_outputViewport->outputRenderWindow() : nullptr;
     auto *helper = window ? window->getOutputHelper(m_outputViewport) : nullptr;
-    if (!helper || !helper->setExtraState(state))
+    if (!helper)
         return false;
+    const bool newState = state && helper->extraState() != state;
+    if (!helper->setExtraState(state))
+        return false;
+    // Geometry is applied before drawing, including for changes from the
+    // output menu and saved settings. Undo it if this state never reached
+    // the output, but never overwrite a replacement staged by a callback.
+    if (newState) {
+        helper->scheduleCommitJob([self = QPointer<Output>(this), state](
+                                      bool ok, WOutputHelper::ExtraState committed,
+                                      const wlr_output_state *) {
+            if (ok || state != committed || !self || !self->output() || self->extraState())
+                return;
+            if (!(state->committed & (WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_SCALE
+                                      | WLR_OUTPUT_STATE_TRANSFORM)))
+                return;
+            self->rotationOutput(self->output()->orientation());
+            self->applyPendingGeometry();
+        }, WOutputHelper::AfterCommitStage);
+    }
     if (auto *woutput = output())
         woutput->scheduleFrame();
     return true;
@@ -605,7 +625,7 @@ WOutputHelper::ExtraState Output::extraState() const
     auto *window = m_outputViewport ? m_outputViewport->outputRenderWindow() : nullptr;
     auto *helper = window ? window->getOutputHelper(m_outputViewport) : nullptr;
     if (!helper)
-        return {};
+        return nullptr;
     return helper->extraState();
 }
 
@@ -1672,7 +1692,7 @@ void Output::setOutputColor(qreal brightness,
     // Everything below talks to the native output; without one there is nothing
     // to commit, and output() may already report null here.
     auto *native = output();
-    if (!native) {
+    if (!native || !targetConfig) {
         if (resultCallback)
             resultCallback(CommitColorResult::Failed);
         return;
@@ -1762,7 +1782,13 @@ void Output::setOutputColor(qreal brightness,
     if (!newState)
         newState = WOutputHelper::ExtraState();
     auto *viewport = screenViewport();
-    auto *renderWindow = screenViewport()->outputRenderWindow();
+    auto *renderWindow = viewport ? viewport->outputRenderWindow() : nullptr;
+    auto *outputHelper = renderWindow ? renderWindow->getOutputHelper(viewport) : nullptr;
+    if (!outputHelper || !outputHelper->output()) {
+        if (resultCallback)
+            resultCallback(CommitColorResult::Failed);
+        return;
+    }
     auto *tr = wlr_color_transform_init_lut_3x1d(gammaSize,
                                                    r.constData(),
                                                    g.constData(),
@@ -1776,35 +1802,42 @@ void Output::setOutputColor(qreal brightness,
     wlr_output_state_set_color_transform(newState.get(), tr);
     wlr_color_transform_unref(tr);
 
-    auto *outputHelper = renderWindow->getOutputHelper(viewport);
-    outputHelper->setExtraState(newState);
+    if (!setExtraState(newState)) {
+        if (resultCallback)
+            resultCallback(CommitColorResult::Failed);
+        return;
+    }
+    outputHelper->scheduleCommitJob(
+        [self = QPointer<Output>(this), target = QPointer<OutputConfig>(targetConfig),
+         brightness, colorTemperature, newState, resultCallback = std::move(resultCallback)](
+            bool success, WOutputHelper::ExtraState state, const wlr_output_state *) {
+            const auto result = self && target && state == newState
+                ? self->finishColorCommit(target, success, brightness, colorTemperature)
+                : CommitColorResult::Failed;
+            if (resultCallback)
+                resultCallback(result);
+        },
+        WOutputHelper::AfterCommitStage);
+    renderWindow->update(viewport);
+}
 
-    outputHelper->scheduleCommitJob([this, targetConfig, outputName, brightness, colorTemperature, newState, resultCallback](bool success, WOutputHelper::ExtraState extraState, const wlr_output_state *) {
-        if (extraState == newState) {
-            if (config() != targetConfig) {
-                if (resultCallback)
-                    resultCallback(CommitColorResult::Failed);
-                applyOutputColorConfig();
-                return;
-            }
-            if (resultCallback)
-                resultCallback(success ? CommitColorResult::Success : CommitColorResult::Failed);
-            if (!success) {
-                qCWarning(lcTlOutput) << "Failed to apply brightness and color temperature settings to output"
-                                          << outputName;
-            } else {
-                targetConfig->setBrightness(brightness);
-                targetConfig->setColorTemperature(colorTemperature);
-                m_appliedBrightness = brightness;
-                m_appliedColorTemperature = colorTemperature;
-            }
-        } else {
-            if (resultCallback)
-                resultCallback(CommitColorResult::Failed);
-            qCWarning(lcTlOutput) << "Commit callback received unexpected state pointer!"
-                                      << "Expected:" << newState.get()
-                                      << "Got:" << extraState.get();
-        }
-    }, WOutputHelper::AfterCommitStage);
-    renderWindow->scheduleFrame(viewport);
+Output::CommitColorResult Output::finishColorCommit(OutputConfig *target, bool success,
+                                                    qreal brightness, uint32_t colorTemperature)
+{
+    if (!output())
+        return CommitColorResult::Failed;
+    if (!success) {
+        qCWarning(lcTlOutput) << "Failed to apply brightness and color temperature to output"
+                              << output()->name();
+        return CommitColorResult::Failed;
+    }
+    if (config() != target) {
+        applyOutputColorConfig();
+        return CommitColorResult::Failed;
+    }
+    target->setBrightness(brightness);
+    target->setColorTemperature(colorTemperature);
+    m_appliedBrightness = brightness;
+    m_appliedColorTemperature = colorTemperature;
+    return CommitColorResult::Success;
 }
