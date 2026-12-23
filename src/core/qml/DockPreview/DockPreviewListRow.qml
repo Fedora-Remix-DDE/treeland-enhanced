@@ -145,6 +145,7 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         text: row.wrapper && row.wrapper.shellSurface
               ? row.wrapper.shellSurface.title : ""
+        textFormat: Text.PlainText
         font: PopoverStyle.titleFont
         color: PopoverStyle.titleColor
         horizontalAlignment: Text.AlignLeft

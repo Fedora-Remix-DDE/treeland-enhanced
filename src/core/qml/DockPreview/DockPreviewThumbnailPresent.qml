@@ -485,6 +485,7 @@ Item {
                     return wrapper && wrapper.shellSurface
                            ? wrapper.shellSurface.title : "";
                 }
+                textFormat: Text.PlainText
                 font: PopoverStyle.titleFont
                 color: PopoverStyle.titleColor
                 horizontalAlignment: Text.AlignLeft

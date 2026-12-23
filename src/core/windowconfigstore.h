@@ -30,7 +30,7 @@ public:
     void resetSplashMismatchCount(const QString &appId);
 
 private:
-    void withSplashUserConfigFor(
+    bool withSplashUserConfigFor(
         const QString &appId, QObject *context,
         std::function<void(const QSize &, const QString &, const QString &, qlonglong)> callback) const;
 
