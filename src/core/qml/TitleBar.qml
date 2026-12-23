@@ -107,6 +107,7 @@ Control {
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter
             text: surface.shellSurface.title
+            textFormat: Text.PlainText
             elide: Text.ElideRight
             color: root.D.ColorSelector.textColor
             font.family: D.DTK.fontManager.t6.family

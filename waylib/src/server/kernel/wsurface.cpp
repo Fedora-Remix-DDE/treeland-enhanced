@@ -27,7 +27,7 @@ WSurfacePrivate::WSurfacePrivate(WSurface *qq, wlr_surface *handle)
 
 WSurfacePrivate::~WSurfacePrivate()
 {
-
+    setBuffer(nullptr);
 }
 
 wl_client *WSurfacePrivate::waylandClient() const

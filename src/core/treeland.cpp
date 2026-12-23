@@ -101,17 +101,16 @@ public:
         auto initializeTreeland = [this, q, initialUid, onInitialized = std::move(onInitialized)] {
             server = qmlEngine->singletonInstance<WaylandServer *>("Treeland", "WaylandServer");
             connect(server, &WaylandServer::requestQuit, q, &Treeland::quit, Qt::QueuedConnection);
-            if (QQuickWindow::graphicsApi() == QSGRendererInterface::Vulkan) {
-                connect(server->window(),
-                        &QQuickWindow::sceneGraphError,
-                        q,
-                        [] (QQuickWindow::SceneGraphError error, const QString &message) {
-                            qCCritical(lcTlCore) << "Scene graph rendering failed; exiting compositor"
-                                                 << "error" << error
-                                                 << "message" << message;
-                            QCoreApplication::exit(EXIT_FAILURE);
-                        });
-            }
+            connect(server->window(),
+                    &QQuickWindow::sceneGraphError,
+                    q,
+                    [] (QQuickWindow::SceneGraphError error, const QString &message) {
+                        qCCritical(lcTlCore) << "Scene graph rendering failed; exiting compositor"
+                                             << "backend" << QQuickWindow::sceneGraphBackend()
+                                             << "error" << error
+                                             << "message" << message;
+                        QCoreApplication::exit(EXIT_FAILURE);
+                    });
 
 #ifndef DISABLE_XWAYLAND
             if (qEnvironmentVariableIsEmpty("WLR_XWAYLAND"))

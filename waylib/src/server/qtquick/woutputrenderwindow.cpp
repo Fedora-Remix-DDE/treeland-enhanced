@@ -83,6 +83,20 @@ WAYLIB_SERVER_BEGIN_NAMESPACE
 
 static thread_local WOutputRenderWindow *s_vulkanRenderWindow = nullptr;
 
+namespace {
+struct ClientBufferUnlocker {
+    void operator()(wlr_buffer *buffer) const {
+        if (!buffer)
+            return;
+        if (auto *client = wlr_client_buffer_get(buffer)) {
+            Q_ASSERT(client->n_ignore_locks > 0);
+            client->n_ignore_locks--;
+        }
+        wlr_buffer_unlock(buffer);
+    }
+};
+}
+
 WOutputRenderWindow *activeVulkanRenderWindow()
 {
     return s_vulkanRenderWindow;
@@ -659,9 +673,10 @@ bool WOutputRenderWindow::prepareTextureSampling(const QList<WSGTextureProvider 
     for (auto *provider : samples) {
         if (!provider || provider->window() != this || !provider->hasTexture())
             continue;
-        // hasTexture() and texture() may be virtual and forward to a proxy
-        // (CursorTextureProvider). Re-check the effective texture so a proxy
-        // without a committed buffer can never be dereferenced here.
+        // hasTexture() and texture() are virtual and CursorTextureProvider
+        // forwards both to its proxy; re-check the effective texture here so a
+        // proxy that has no texture yet can never produce a null dereference
+        // in the render thread (observed crash in prepareTextureSampling).
         auto *qtTexture = provider->texture();
         if (!qtTexture)
             continue;
@@ -672,8 +687,13 @@ bool WOutputRenderWindow::prepareTextureSampling(const QList<WSGTextureProvider 
         if (target && (rhiTexture == target
                        || (targetBuffer && (buffer == targetBuffer
                                             || WRenderHelper::lookupBuffer(rhiTexture) == targetBuffer)))) {
-            // A conservative lookup can see the destination's own provider.
-            // An actual material binding to it would be a feedback loop.
+            // A conservative lookup can see the destination's own provider
+            // (for example the output renderer's cached buffer provider), so
+            // matching the render target alone is not a feedback loop. Only
+            // fail when the material actually sampled this provider in this
+            // pass. Failing on unknownSamples as well would abandon every
+            // output pass that contains a custom QSGRenderNode and blank the
+            // whole scene.
             if (providers.contains(provider))
                 ok = false;
             continue;
@@ -695,7 +715,14 @@ bool WOutputRenderWindow::prepareTextureSampling(const QList<WSGTextureProvider 
             && wlr_buffer_get_dmabuf(client->source, &attributes)) {
             // Only client-owned read-only images can span physical passes.
             // Release them before capture/submit, even when recording fails.
-            d->clientSamples.insert(texture, {wlr_buffer_lock(buffer), wlr_buffer_unlock});
+            // Match BufferRef/SurfaceBufferRef accounting: a locked client
+            // buffer held across passes must also bump n_ignore_locks.
+            wlr_buffer_lock(buffer);
+            if (auto *clientBuffer = wlr_client_buffer_get(buffer))
+                clientBuffer->n_ignore_locks++;
+            d->clientSamples.insert(
+                texture,
+                std::shared_ptr<wlr_buffer>(buffer, ClientBufferUnlocker{}));
         } else {
             d->passSamples.append(texture);
         }
@@ -1840,6 +1867,20 @@ bool WOutputRenderWindowPrivate::initRCWithRhi()
         auto instance = wlr_vk_renderer_get_instance(m_renderer);
         vkInstance->setVkInstance(instance);
         vkInstance->setApiVersion({1, 1, 0});
+        // Report the exact instance extensions enabled by dde-wlroots. QVulkanInstance
+        // adoption does not filter or query them, so hardcoding a list could
+        // advertise extensions the instance does not actually have (or hide
+        // VK_EXT_debug_utils / portability extensions that QRhi inspects).
+        size_t extensionCount = 0;
+        const char *const *enabledExtensions =
+            wlr_vk_renderer_get_instance_extensions(m_renderer, &extensionCount);
+        QByteArrayList extensions;
+        extensions.reserve(int(extensionCount));
+        for (size_t i = 0; i < extensionCount; ++i) {
+            if (enabledExtensions[i])
+                extensions.append(QByteArray(enabledExtensions[i]));
+        }
+        vkInstance->setExtensions(extensions);
         if (!vkInstance->create())
             return false;
         q->setVulkanInstance(vkInstance.data());

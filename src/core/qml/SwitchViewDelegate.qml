@@ -90,6 +90,7 @@ Item {
                             const title = xdg ? xdg.title : ""
                             return title && title.length > 0 ? title : wrapper.appId
                         }
+                        textFormat: Text.PlainText
                         elide: Qt.ElideRight
                         font: D.DTK.fontManager.t6
                     }

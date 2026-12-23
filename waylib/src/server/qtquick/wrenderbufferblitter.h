@@ -19,6 +19,7 @@ class Q_DECL_EXPORT WRenderBufferBlitter : public QQuickItem, public WObject
     Q_PROPERTY(QQuickItem* content READ content CONSTANT)
     Q_PROPERTY(bool offscreen READ offscreen WRITE setOffscreen NOTIFY offscreenChanged FINAL)
     Q_PROPERTY(int damageExpansion READ damageExpansion WRITE setDamageExpansion NOTIFY damageExpansionChanged FINAL)
+    Q_PROPERTY(int contentRevision READ contentRevision WRITE setContentRevision NOTIFY contentRevisionChanged FINAL)
     QML_NAMED_ELEMENT(RenderBufferBlitter)
 
 public:
@@ -36,10 +37,13 @@ public:
 
     int damageExpansion() const;
     void setDamageExpansion(int px);
+    int contentRevision() const;
+    void setContentRevision(int revision);
 
 Q_SIGNALS:
     void offscreenChanged();
     void damageExpansionChanged();
+    void contentRevisionChanged();
 
 private Q_SLOTS:
     void invalidateSceneGraph();

@@ -92,7 +92,8 @@ public:
     RenderTarget acquireRenderTarget(QQuickRenderControl *rc, wlr_buffer *buffer,
                                      WGlobal::ColorLoadPolicy mode = WGlobal::ColorLoadPolicy::DontCare,
                                      bool useVulkanBackdrop = false,
-                                     bool withDepthStencil = true);
+                                     bool withDepthStencil = true,
+                                     bool retainBuffer = false);
     QQuickRenderTarget preserveRenderTarget(wlr_buffer *buffer,
                                             bool useVulkanBackdrop = false) const;
     QQuickRenderTarget vulkanBackdropResumeRenderTarget(wlr_buffer *buffer) const;
@@ -227,6 +228,7 @@ public:
     static wlr_buffer *lookupBuffer(const QRhiTexture *texture);
     // Direct backdrop sampling requires an imported image with sampled usage.
     static bool canSampleRenderBuffer(const QRhiTexture *texture);
+    static int renderBufferVkFormat(const QRhiTexture *texture);
     // False when WAYLIB_VULKAN_DIRECT_BACKDROP=0. It gates both the wlroots
     // sampled-usage opt-in and the direct backdrop path, so disabling it also
     // removes the extra VkImage usage from every output buffer.

@@ -40,27 +40,41 @@ Item {
         || brightness != 0 || contrast != 0 || saturation != 0
 
 
-    MultiEffect {
-        id: processedSource
+    // Only instantiate the MultiEffect chain and its layer texture when a
+    // colour/blur pre-pass is actually requested. Glass-only configurations
+    // sample the source directly.
+    Loader {
+        id: processedLoader
         anchors.fill: parent
-        visible: effect.multiEffectEnabled
-        source: effect.source
-        autoPaddingEnabled: false
-        blurEnabled: effect.blurEnabled
-        blur: effect.blurAmount
-        blurMax: effect.blurMax
-        blurMultiplier: effect.blurMultiplier
-        brightness: effect.brightness
-        contrast: effect.contrast
-        saturation: effect.saturation
-    }
-    ShaderEffectSource {
-        id: processedTexture
-        anchors.fill: parent
-        sourceItem: processedSource
-        hideSource: true
-        live: true
-        visible: false
+        active: effect.multiEffectEnabled
+        sourceComponent: Item {
+            anchors.fill: parent
+            readonly property alias textureSource: processedTexture
+
+            MultiEffect {
+                id: processedSource
+                anchors.fill: parent
+                source: effect.source
+                autoPaddingEnabled: false
+                blurEnabled: effect.blurEnabled
+                blur: effect.blurAmount
+                blurMax: effect.blurMax
+                blurMultiplier: effect.blurMultiplier
+                brightness: effect.brightness
+                contrast: effect.contrast
+                saturation: effect.saturation
+            }
+            ShaderEffectSource {
+                id: processedTexture
+                anchors.fill: parent
+                sourceItem: processedSource
+                hideSource: true
+                // Live updates are only triggered when the layer's source
+                // scene graph changes; a static glass surface does not re-grab.
+                live: true
+                visible: false
+            }
+        }
     }
 
     ShaderEffect {
@@ -68,7 +82,8 @@ Item {
         objectName: "glassShader"
         anchors.fill: parent
         smooth: true
-        property variant source: effect.multiEffectEnabled ? processedTexture : effect.source
+        property variant source: processedLoader.active && processedLoader.item
+                                ? processedLoader.item.textureSource : effect.source
         // Property order MUST match the UBO layout in liquidglass.frag (after qt_Matrix, qt_Opacity)
         readonly property vector2d itemSize: Qt.vector2d(Math.max(width, 1), Math.max(height, 1))
         readonly property vector4d frameRect: Qt.vector4d(effect.frameRect.x, effect.frameRect.y,

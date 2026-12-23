@@ -424,6 +424,7 @@ Item {
 
                         contentItem: Text {
                             text: wrapper.shellSurface.title
+                            textFormat: Text.PlainText
                             elide: Qt.ElideRight
                             font: D.DTK.fontManager.t6
                         }

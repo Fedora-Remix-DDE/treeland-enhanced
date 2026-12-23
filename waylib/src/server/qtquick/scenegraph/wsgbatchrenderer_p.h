@@ -824,6 +824,15 @@ public:
     // Content dirty region (scene graph damage only). Used for wlr_damage_ring.
     const WDamageRegion &lastFlushRegion() const;
 
+    struct BackdropRevision {
+        quint64 node = 0;
+        quint64 sample = 0;
+        quint64 scene = 0;
+        bool operator==(const BackdropRevision &) const = default;
+    };
+    BackdropRevision backdropRevision(const QSGRenderNode *node, const QRect &sampleScissor) const;
+    bool isBackdropRenderNode(const QSGRenderNode *node) const;
+
     WSGDamageTracker *damageTracker() const;
     void setDamage(WDamageRegion flush, WDamageRegion renderRegion,
                    const QRect &targetSceneRect = {});
@@ -1096,7 +1105,7 @@ private:
         QRhiBuffer *ubuf = nullptr;
         QRhiBuffer *vbuf = nullptr;
         QRhiShaderResourceBindings *srb = nullptr;
-        const QRhiRenderPassDescriptor *rpDesc = nullptr;
+        QList<quint32> rpDescFormat;
         QShader vs;
         QShader fs;
         inline void reset();
@@ -1182,7 +1191,7 @@ void Renderer::DamageClearData::reset()
     vbuf = nullptr;
     delete srb;
     srb = nullptr;
-    rpDesc = nullptr;
+    rpDescFormat.clear();
     vs = QShader();
     fs = QShader();
 }

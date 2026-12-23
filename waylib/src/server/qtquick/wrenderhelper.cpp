@@ -61,6 +61,7 @@ struct Q_DECL_HIDDEN RhiRenderEntry {
     const QRhiTexture *texture;
     wlr_buffer *buffer;
     bool sampleable = false;
+    int vkFormat = 0;
 };
 
 Q_GLOBAL_STATIC(QVector<RhiRenderEntry>, s_rhiRenderBuffers)
@@ -151,6 +152,8 @@ void deferVulkanCleanup(std::function<void()> cleanup)
 } // namespace
 
 #ifdef ENABLE_VULKAN_RENDER
+static bool vulkanQueueMatchesRenderer(QRhi *rhi, wlr_renderer *renderer, const char *purpose);
+
 static QString hex32(uint32_t value)
 {
     return QStringLiteral("0x%1").arg(value, 8, 16, QLatin1Char('0'));
@@ -378,7 +381,10 @@ void WRenderHelper::retireVulkanResourceAfterFrame(QRhi *rhi,
         return;
     }
 
-    appendVulkanRetirement(queue, queue->lastEndedSlot, std::move(cleanup));
+    const int slot = queue->currentSlot >= 0
+        ? queue->currentSlot
+        : queue->lastEndedSlot;
+    appendVulkanRetirement(queue, slot, std::move(cleanup));
 }
 
 void WRenderHelper::finishVulkanRetirements(QRhi *rhi)
@@ -679,8 +685,7 @@ bool WRenderHelper::importVulkanFrameFence(QRhi *rhi)
     fdInfo.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
 
     int syncFd = -1;
-    if (state->getSemaphoreFd(state->dev, &fdInfo, &syncFd) != VK_SUCCESS
-        || syncFd < 0) {
+    if (state->getSemaphoreFd(state->dev, &fdInfo, &syncFd) != VK_SUCCESS) {
         qCWarning(lcWlRenderHelper)
             << "Vulkan frame fence disabled: failed to export the frame semaphore";
         state->enabled = false;
@@ -688,9 +693,14 @@ bool WRenderHelper::importVulkanFrameFence(QRhi *rhi)
     }
 
     const quint64 point = ++state->framePoint;
-    const bool ok = wlr_drm_syncobj_timeline_import_sync_file(
-        state->timeline, point, syncFd);
-    close(syncFd);
+    // SYNC_FD export of an already-signaled semaphore may validly return -1.
+    // Importing -1 means "already signaled"; signal the syncobj point directly.
+    const bool alreadySignaled = syncFd == -1;
+    bool ok = alreadySignaled
+        ? wlr_drm_syncobj_timeline_signal(state->timeline, point)
+        : wlr_drm_syncobj_timeline_import_sync_file(state->timeline, point, syncFd);
+    if (syncFd >= 0)
+        close(syncFd);
     if (!ok) {
         qCWarning(lcWlRenderHelper)
             << "Vulkan frame fence disabled: failed to import the frame sync_file";
@@ -784,7 +794,13 @@ struct Q_DECL_HIDDEN BufferData {
         resetWindowRenderTarget();
     }
 
+    // Non-owning handle nulled when the wlr_buffer is destroyed.
     WPointer<wlr_buffer> buffer;
+    // Optional strong reference for caller-owned targets (for example
+    // ext-image-copy-capture client buffers). Swapchain buffers are owned by
+    // their swapchain and must not be locked here: the swapchain releases a
+    // slot only when the buffer lock count reaches zero.
+    WBufferUnlockPtr retainedBuffer;
     std::unique_ptr<WListenerOwner> bufferListenerOwner;
     // for software renderer
     WImageRenderTarget paintDevice;
@@ -1389,7 +1405,10 @@ public:
         , renderer(renderer)
     {}
     ~WRenderHelperPrivate() {
-        resetRenderBuffer(false);
+        // Keep the wlroots buffer alive until QRhi has released its deferred
+        // image views; dropping BufferData here would let wlroots destroy the
+        // VkImage while QRhi still owns views/framebuffers for it.
+        resetRenderBuffer(true);
         cleanupRetiredRenderBuffers(true);
     }
 
@@ -1574,13 +1593,15 @@ bool WRenderHelperPrivate::ensureRhiRenderTarget(QQuickRenderControl *rc,
     data->depthStencilUsed = withDepthStencil;
 
     if (auto texture = data->windowRenderTarget.res.texture) {
-        RhiRenderEntry entry { data->windowRenderTarget.rt.renderTarget, texture, data->buffer.get() };
+        RhiRenderEntry entry { data->windowRenderTarget.rt.renderTarget, texture, data->buffer };
         entry.sampleable = data->sampleable;
+        entry.vkFormat = data->renderTargetVkFormat;
         s_rhiRenderBuffers->append(entry);
         if (data->preserveWindowRenderTarget.rt.renderTarget) {
-            s_rhiRenderBuffers->append({ data->preserveWindowRenderTarget.rt.renderTarget,
-                                         texture, data->buffer.get(),
-                                         data->sampleable });
+            RhiRenderEntry preserveEntry { data->preserveWindowRenderTarget.rt.renderTarget,
+                                           texture, data->buffer,
+                                           data->sampleable, data->renderTargetVkFormat };
+            s_rhiRenderBuffers->append(preserveEntry);
         }
     }
     return true;
@@ -1709,10 +1730,10 @@ bool WRenderHelperPrivate::ensureVulkanBackdropRenderTargets(QQuickRenderControl
 
     s_rhiRenderBuffers->append({
         data->vulkanBackdropWindowRenderTarget.rt.renderTarget,
-        colorTexture, data->buffer, data->sampleable });
+        colorTexture, data->buffer, data->sampleable, data->renderTargetVkFormat });
     s_rhiRenderBuffers->append({
         data->vulkanBackdropPreserveWindowRenderTarget.rt.renderTarget,
-        colorTexture, data->buffer, data->sampleable });
+        colorTexture, data->buffer, data->sampleable, data->renderTargetVkFormat });
 
     if (WVulkanTrace::enabled()) {
         qCDebug(lcWlRenderHelper).noquote()
@@ -1806,6 +1827,9 @@ bool WRenderHelper::acquireRenderBuffer(QQuickRenderControl *rc, wlr_buffer *buf
                                     << "size" << wlrBufferSize(buffer);
         return false;
     }
+
+    if (!vulkanQueueMatchesRenderer(rc->rhi(), d->renderer, "render-buffer-acquire"))
+        return false;
 
     auto commandBuffer = rc->commandBuffer();
     if (!commandBuffer) {
@@ -1915,6 +1939,9 @@ bool WRenderHelper::releaseRenderBuffer(QQuickRenderControl *rc,
                                     << "size" << wlrBufferSize(buffer);
         return false;
     }
+
+    if (!vulkanQueueMatchesRenderer(rc->rhi(), d->renderer, "render-buffer-release"))
+        return false;
 
     auto commandBuffer = rc->commandBuffer();
     if (!commandBuffer) {
@@ -2316,7 +2343,8 @@ wlr_buffer *WRenderHelper::toBuffer(wlr_renderer *renderer, QSGTexture *texture,
 WRenderHelper::RenderTarget WRenderHelper::acquireRenderTarget(QQuickRenderControl *rc, wlr_buffer *buffer,
                                                                WGlobal::ColorLoadPolicy mode,
                                                                bool useVulkanBackdrop,
-                                                               bool withDepthStencil)
+                                                               bool withDepthStencil,
+                                                               bool retainBuffer)
 {
     W_D(WRenderHelper);
     Q_ASSERT(buffer);
@@ -2333,6 +2361,8 @@ WRenderHelper::RenderTarget WRenderHelper::acquireRenderTarget(QQuickRenderContr
     for (int i = 0; i < d->buffers.count(); ++i) {
         auto data = d->buffers[i];
         if (data->buffer == buffer) {
+            if (retainBuffer && !data->retainedBuffer)
+                data->retainedBuffer.reset(wlr_buffer_lock(buffer));
             if (isSoftware && !refreshSoftwarePaintDevice(data.get(), buffer))
                 return {};
             if (data->renderTarget.isNull() || (isVulkan && withDepthStencil != data->depthStencilUsed)) {
@@ -2380,6 +2410,8 @@ WRenderHelper::RenderTarget WRenderHelper::acquireRenderTarget(QQuickRenderContr
 
     std::unique_ptr<BufferData> bufferData(new BufferData);
     bufferData->buffer = buffer;
+    if (retainBuffer)
+        bufferData->retainedBuffer.reset(wlr_buffer_lock(buffer));
     bufferData->colorPreserved = needPreserve;
 
     QQuickRenderTarget rt;
@@ -2768,6 +2800,29 @@ void WRenderHelper::setupRendererBackend(wlr_backend *testBackend)
         ? QByteArray()
         : QByteArrayLiteral("WLR_RENDERER=") + wlrRenderer;
 
+    const QByteArray qtQuickBackend = qgetenv("QT_QUICK_BACKEND").trimmed().toLower();
+    const QByteArray qsgRhiBackend = qgetenv("QSG_RHI_BACKEND").trimmed().toLower();
+    const bool softwareSceneGraph = qtQuickBackend == "software";
+    if (softwareSceneGraph) {
+        if (!wlrRenderer.isEmpty() && wlrRenderer != "auto" && wlrRenderer != "pixman") {
+            qCFatal(lcWlRenderHelper)
+                << "QT_QUICK_BACKEND=software conflicts with WLR_RENDERER=" << wlrRenderer
+                << "; use WLR_RENDERER=pixman or unset QT_QUICK_BACKEND";
+        }
+        if (!qsgRhiBackend.isEmpty()) {
+            qCFatal(lcWlRenderHelper)
+                << "QT_QUICK_BACKEND=software conflicts with QSG_RHI_BACKEND="
+                << qgetenv("QSG_RHI_BACKEND");
+        }
+        s_rendererBackendInfo.userSpecified = true;
+        s_rendererBackendInfo.requestedBackend = QByteArrayLiteral("QT_QUICK_BACKEND=software");
+        s_rendererBackendInfo.api = QSGRendererInterface::Software;
+        s_rendererBackendInfo.reason = QStringLiteral("explicit Qt software scene graph");
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+        WVulkanTrace::activate(false);
+        return;
+    }
+
     if (wlrRenderer == "auto" || wlrRenderer.isEmpty()) {
         if (qEnvironmentVariableIsSet("QSG_RHI_BACKEND")
             || (qEnvironmentVariableIsSet("QT_QUICK_BACKEND")
@@ -2836,21 +2891,37 @@ void WRenderHelper::setupRendererBackend(wlr_backend *testBackend)
         s_rendererBackendInfo.api = QSGRendererInterface::OpenGL;
         s_rendererBackendInfo.reason = QStringLiteral("explicit WLR_RENDERER=gles2");
         QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
+        if (QQuickWindow::sceneGraphBackend() == QLatin1String("software")) {
+            qCFatal(lcWlRenderHelper)
+                << "WLR_RENDERER=gles2 cannot be combined with a software Qt Quick scene graph";
+        }
     } else if (wlrRenderer == "vulkan") {
         if (!hasVulkanSupport())
             qCFatal(lcWlRenderHelper) << "WLR_RENDERER=vulkan requires Vulkan support in Qt and wlroots";
         s_rendererBackendInfo.api = QSGRendererInterface::Vulkan;
         s_rendererBackendInfo.reason = QStringLiteral("explicit WLR_RENDERER=vulkan");
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
-        if (QQuickWindow::graphicsApi() != QSGRendererInterface::Vulkan) {
+        if (QQuickWindow::graphicsApi() != QSGRendererInterface::Vulkan
+            || QQuickWindow::sceneGraphBackend() == QLatin1String("software")) {
             qCFatal(lcWlRenderHelper)
                 << "WLR_RENDERER=vulkan did not select the QML Vulkan RHI backend"
-                << "actual" << GraphicsApiName(QQuickWindow::graphicsApi());
+                << "actual" << GraphicsApiName(QQuickWindow::graphicsApi())
+                << "sceneGraphBackend" << QQuickWindow::sceneGraphBackend();
         }
     } else if (wlrRenderer == "pixman") {
+        if (!qsgRhiBackend.isEmpty()) {
+            qCFatal(lcWlRenderHelper)
+                << "WLR_RENDERER=pixman conflicts with QSG_RHI_BACKEND="
+                << qgetenv("QSG_RHI_BACKEND");
+        }
         s_rendererBackendInfo.api = QSGRendererInterface::Software;
         s_rendererBackendInfo.reason = QStringLiteral("explicit WLR_RENDERER=pixman");
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+        if (QQuickWindow::sceneGraphBackend() != QLatin1String("software")) {
+            qCFatal(lcWlRenderHelper)
+                << "WLR_RENDERER=pixman did not select the software Qt Quick scene graph"
+                << "actual" << QQuickWindow::sceneGraphBackend();
+        }
     } else {
         qCFatal(lcWlRenderHelper) << "Unknown or unsupported WLR_RENDERER:" << wlrRenderer;
     }
@@ -3196,6 +3267,27 @@ bool WRenderHelper::makeTexture(QRhi *rhi, wlr_texture *handle, QSGPlainTexture 
 }
 
 #ifdef ENABLE_VULKAN_RENDER
+static bool vulkanQueueMatchesRenderer(QRhi *rhi, wlr_renderer *renderer, const char *purpose)
+{
+    if (!rhi || rhi->backend() != QRhi::Vulkan || !renderer || !wlr_renderer_is_vk(renderer))
+        return false;
+    const auto *nativeHandles = static_cast<const QRhiVulkanNativeHandles *>(rhi->nativeHandles());
+    if (!nativeHandles
+        || nativeHandles->dev != wlr_vk_renderer_get_device(renderer)
+        || nativeHandles->gfxQueueFamilyIdx != wlr_vk_renderer_get_queue_family(renderer)
+        || nativeHandles->gfxQueue != waylib_vk_renderer_get_queue(renderer)) {
+        qCWarning(lcWlRenderHelper)
+            << "Vulkan queue mismatch; refusing to record wlroots barrier"
+            << "purpose" << purpose
+            << "qtDevice" << (nativeHandles ? nativeHandles->dev : VK_NULL_HANDLE)
+            << "wlrootsDevice" << wlr_vk_renderer_get_device(renderer)
+            << "qtQueueFamily" << (nativeHandles ? nativeHandles->gfxQueueFamilyIdx : 0)
+            << "wlrootsQueueFamily" << wlr_vk_renderer_get_queue_family(renderer);
+        return false;
+    }
+    return true;
+}
+
 bool WRenderHelper::beginTextureSyncBatch(QQuickRenderControl *rc,
                                           wlr_renderer *renderer,
                                           bool verifyQueue)
@@ -3665,8 +3757,9 @@ bool WRenderHelper::prepareTextureForSampling(QQuickRenderControl *rc,
     wlr_vk_image_attribs rawAttribs = {};
     wlr_vk_texture_get_image_attribs(texture, &rawAttribs);
 
-    if (!rc || !rc->rhi() || rc->rhi()->backend() != QRhi::Vulkan) {
-        qCWarning(lcWlQtQuickTexture) << "Vulkan texture sampling prepare failed: missing Vulkan QRhi"
+    if (!rc || !rc->rhi() || rc->rhi()->backend() != QRhi::Vulkan
+        || !vulkanQueueMatchesRenderer(rc->rhi(), renderer, "texture-prepare")) {
+        qCWarning(lcWlQtQuickTexture) << "Vulkan texture sampling prepare failed: missing/mismatched Vulkan QRhi"
                                       << "purpose" << purpose
                                       << "wlrTexture" << texture
                                       << "image" << vkImageName(rawAttribs.image)
@@ -3775,8 +3868,9 @@ bool WRenderHelper::finishTextureSampling(QQuickRenderControl *rc,
     wlr_vk_image_attribs attribs = {};
     wlr_vk_texture_get_image_attribs(texture, &attribs);
 
-    if (!rc || !rc->rhi() || rc->rhi()->backend() != QRhi::Vulkan) {
-        qCWarning(lcWlQtQuickTexture) << "Vulkan texture sampling finish failed: missing Vulkan QRhi"
+    if (!rc || !rc->rhi() || rc->rhi()->backend() != QRhi::Vulkan
+        || !vulkanQueueMatchesRenderer(rc->rhi(), renderer, "texture-finish")) {
+        qCWarning(lcWlQtQuickTexture) << "Vulkan texture sampling finish failed: missing/mismatched Vulkan QRhi"
                                       << "purpose" << purpose
                                       << "wlrTexture" << texture
                                       << "image" << vkImageName(attribs.image)
@@ -4016,6 +4110,15 @@ bool WRenderHelper::canSampleRenderBuffer(const QRhiTexture *texture)
     }
 
     return false;
+}
+
+int WRenderHelper::renderBufferVkFormat(const QRhiTexture *texture)
+{
+    for (const auto &entry : std::as_const(*s_rhiRenderBuffers)) {
+        if (entry.texture == texture)
+            return entry.vkFormat;
+    }
+    return 0;
 }
 
 bool WRenderHelper::vulkanDirectBackdropEnabled()

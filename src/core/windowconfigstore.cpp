@@ -53,6 +53,10 @@ void WindowConfigStore::withSplashConfigFor(const QString &appId,
     }
 
     auto *config = DConfigManager::instance()->appConfig(appId);
+    if (!config) {
+        skipCallback();
+        return;
+    }
     auto *ctx = context ? context : const_cast<WindowConfigStore *>(this);
     const QPointer<WindowConfigStore> store(const_cast<WindowConfigStore *>(this));
     const auto applyConfig = [store, config, appId, ctx, callback, skipCallback] {
@@ -66,7 +70,8 @@ void WindowConfigStore::withSplashConfigFor(const QString &appId,
             skipCallback();
             return;
         }
-        store->withSplashUserConfigFor(appId, ctx, callback);
+        if (!store->withSplashUserConfigFor(appId, ctx, callback))
+            skipCallback();
     };
     if (configurationReady(config)) {
         applyConfig();
@@ -87,11 +92,16 @@ void WindowConfigStore::withSplashConfigFor(const QString &appId,
             applyAndDisconnect, Qt::SingleShotConnection);
 }
 
-void WindowConfigStore::withSplashUserConfigFor(
+bool WindowConfigStore::withSplashUserConfigFor(
     const QString &appId, QObject *context,
     std::function<void(const QSize &, const QString &, const QString &, qlonglong)> callback) const
 {
     auto *config = DConfigManager::instance()->appUserConfig(m_uid, appId);
+    if (!config) {
+        qCWarning(lcTlCore) << "WindowConfigStore: no app user config for" << appId
+                            << "and UID" << m_uid;
+        return false;
+    }
     const auto applyConfig = [config, appId, uid = m_uid, callback] {
         if (config->isInitializeFailed()) {
             qCWarning(lcTlConfig) << "AppUserConfig initialization failed for app" << appId
@@ -105,7 +115,7 @@ void WindowConfigStore::withSplashUserConfigFor(
     };
     if (configurationReady(config)) {
         applyConfig();
-        return;
+        return true;
     }
 
     const QPointer<QObject> waitContext(new QObject(context));
@@ -120,6 +130,7 @@ void WindowConfigStore::withSplashUserConfigFor(
             applyAndDisconnect, Qt::SingleShotConnection);
     connect(config, &AppUserConfig::configInitializeFailed, waitContext.data(),
             applyAndDisconnect, Qt::SingleShotConnection);
+    return true;
 }
 
 void WindowConfigStore::recordSplashMismatch(const QString &appId)

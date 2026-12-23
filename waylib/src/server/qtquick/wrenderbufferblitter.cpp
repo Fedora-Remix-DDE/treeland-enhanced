@@ -99,6 +99,8 @@ public:
     QQuickItem *container = nullptr;
     mutable BlitTextureProvider *tp = nullptr;
     int damageExpansion = 0;
+    int contentRevision = 0;
+    bool contentChanged = false;
 };
 
 class Q_DECL_HIDDEN Content : public QQuickItem
@@ -264,6 +266,22 @@ void WRenderBufferBlitter::setDamageExpansion(int px)
     Q_EMIT damageExpansionChanged();
 }
 
+int WRenderBufferBlitter::contentRevision() const
+{
+    return d_func()->contentRevision;
+}
+
+void WRenderBufferBlitter::setContentRevision(int revision)
+{
+    W_D(WRenderBufferBlitter);
+    if (d->contentRevision == revision)
+        return;
+    d->contentRevision = revision;
+    d->contentChanged = true;
+    update();
+    Q_EMIT contentRevisionChanged();
+}
+
 void WRenderBufferBlitter::invalidateSceneGraph()
 {
     W_D(WRenderBufferBlitter);
@@ -290,6 +308,12 @@ QSGNode *WRenderBufferBlitter::updatePaintNode(QSGNode *oldNode, [[maybe_unused]
     if (Q_LIKELY(node)) {
         node->resize(size());
         node->setDamageExpansion(d->damageExpansion);
+        // The effect subtree is drawn by the blitter's inline renderer.
+        // Its source and geometry can stay unchanged when its pixels change.
+        if (d->contentChanged) {
+            node->markDirty(QSGNode::DirtyForceUpdate);
+            d->contentChanged = false;
+        }
         return node;
     }
 
@@ -300,9 +324,10 @@ QSGNode *WRenderBufferBlitter::updatePaintNode(QSGNode *oldNode, [[maybe_unused]
     }
 
     node->setContentItem(d->container);
-    node->setTextureChangedCallback(onTextureChanged, d);
+    node->setTextureChangedCallback(onTextureChanged, d, this);
     node->resize(size());
     node->setDamageExpansion(d->damageExpansion);
+    d->contentChanged = false;
     onTextureChanged(node, d);
 
     return node;

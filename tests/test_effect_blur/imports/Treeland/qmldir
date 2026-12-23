@@ -1,0 +1,4 @@
+module Treeland
+singleton WaylandServer 2.0 WaylandServer.qml
+Wallpaper 2.0 Wallpaper.qml
+SurfaceWrapper 2.0 SurfaceWrapper.qml

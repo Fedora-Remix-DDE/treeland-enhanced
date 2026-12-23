@@ -45,9 +45,10 @@ public:
     bool contentHasClip() const;
 
     typedef void(*TextureChangedNotifer)(WRenderBufferNode *node, void *data);
-    void setTextureChangedCallback(TextureChangedNotifer callback, void *data);
+    void setTextureChangedCallback(TextureChangedNotifer callback, void *data,
+                                   QObject *context);
     inline void doNotifyTextureChanged() {
-        if (!m_renderCallback)
+        if (!m_renderCallback || !m_callbackContext)
             return;
         m_renderCallback(this, m_callbackData);
     }
@@ -82,6 +83,7 @@ public:
         QMargins expansion;
         QRect sampleRect;         // item rect + expansion, in target pixels
         QVector<QRect> scissors;  // the pass's scissor rects, empty = full pass
+        bool reusedSnapshot = false;
         bool hasContent = false;  // the effect content node existed
         bool valid = false;       // at least one render happened
     };
@@ -118,6 +120,7 @@ protected:
     QScopedPointer<QSGTexture> m_texture;
     TextureChangedNotifer m_renderCallback = nullptr;
     void *m_callbackData = nullptr;
+    QPointer<QObject> m_callbackContext;
     CopyInfo m_copyInfo;
 };
 

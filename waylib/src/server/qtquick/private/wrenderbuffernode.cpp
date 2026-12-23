@@ -1046,7 +1046,7 @@ public:
     }
 
     void updateCopyInfo(const QPoint &sourcePos, const QRect &copyRect,
-                        const QSize &targetSize, const QSize &textureSize)
+                        const QSize &targetSize, const QSize &textureSize, bool reused = false)
     {
         m_copyInfo.sourcePos = sourcePos;
         m_copyInfo.copyRect = copyRect;
@@ -1056,6 +1056,7 @@ public:
         m_copyInfo.itemSize = m_rect.size();
         m_copyInfo.devicePixelRatio = effectiveDevicePixelRatio();
         m_copyInfo.expansion = m_damageExpansion;
+        m_copyInfo.reusedSnapshot = reused;
         m_copyInfo.hasContent = contentNode != nullptr;
         m_copyInfo.valid = true;
         // The blur samples the item rect grown by the expansion, in target
@@ -1307,6 +1308,21 @@ public:
                 vulkanRotationDirect = true;
             }
 
+            // QRhi's RGB10A2 format maps to VK_FORMAT_A2B10G10R10, while
+            // ARGB2101010/XRGB2101010 canvases use A2R10G10B10. vkCmdCopyImage
+            // copies raw bits and would swap R/B. Direct sampling keeps the
+            // exact format; disable only the copy/rotation scratch path.
+            constexpr int kVkFormatA2R10G10B10UnormPack32 = 58;
+            const bool exactTenBitCopyMismatch =
+                ct->format() == QRhiTexture::RGB10A2
+                && WRenderHelper::renderBufferVkFormat(ct)
+                    == kVkFormatA2R10G10B10UnormPack32;
+            if (!vulkanDirect && !(hasRotation && vulkanRotationDirect)
+                && exactTenBitCopyMismatch) {
+                setVulkanUnavailable(
+                    "exact A2R10G10B10 backdrop copy is unsupported", ct);
+                return;
+            }
             if (!vulkanDirect && !(hasRotation && vulkanRotationDirect)
                 && !canCopy) {
                 // Neither a sampled full-canvas direct path nor a transfer
@@ -1491,22 +1507,74 @@ public:
                 disableVulkanForFrame("lost a prepared backdrop attachment", ct);
                 return;
             }
-            renderVulkan(ct, vulkanDirect ? ct : texture->data, scissors);
-            if (vulkanReady)
-                updateCopyInfo(geometry.copy.topLeft(), geometry.copy, ct->pixelSize(), geometry.size);
+            auto *target = vulkanDirect ? ct : texture->data;
+            const auto sample = backdropSample(vulkanDirect ? nullptr : target, ct);
+            const bool reuse = canReuseSample(sample, target);
+            renderVulkan(ct, target, scissors, reuse);
+            rememberSample(sample, ct, reuse, vulkanReady);
             return;
         }
         if (glesReady) {
             const auto texture = glesTexture.lock();
             auto *ct = currentRenderTexture();
-            if (!texture || !renderGles(ct, texture->data, scissors))
+            auto *target = texture ? texture->data : nullptr;
+            const auto sample = backdropSample(target, ct);
+            const bool reuse = canReuseSample(sample, target);
+            const bool drawn = texture && renderGles(ct, texture->data, scissors, reuse);
+            rememberSample(sample, ct, reuse, drawn);
+            if (!drawn)
                 failGles("failed to draw the backdrop");
-            else
-                updateCopyInfo(geometry.copy.topLeft(), geometry.copy, ct->pixelSize(), geometry.size);
         }
     }
 
 private:
+    struct BackdropSample {
+        QPointer<WBufferRenderer> output;
+        WSGBatchRenderer::Renderer::BackdropRevision revision;
+        quint64 texture = 0;
+        QMatrix4x4 sceneToBuffer;
+        QRect copy;
+        bool operator==(const BackdropSample &) const = default;
+    };
+
+    BackdropSample backdropSample(QRhiTexture *texture, QRhiTexture *canvas) const
+    {
+        // The tracker describes the whole untransformed copy only when it
+        // isn't clipped or resampled. Direct Vulkan views have no snapshot.
+        auto *output = maybeBufferRenderer();
+        auto *batch = output ? output->batchRenderer() : nullptr;
+        if (!texture || !canvas || !contentNode || !batch || !batch->passStatus().valid
+            || geometry.resample || clipList())
+            return {};
+        QRect sampleScissor = geometry.copy;
+        // QRhi scissors use a bottom-left origin, like GLES texture copies.
+        if (!canvas->rhi()->isYUpInFramebuffer())
+            sampleScissor.moveTop(canvas->pixelSize().height() - sampleScissor.y() - sampleScissor.height());
+        const auto revision = batch->backdropRevision(this, sampleScissor);
+        if (!revision.node)
+            return {};
+        return { output, revision, texture->globalResourceId(),
+                 output->sceneToBufferTransform(output->pixelSize()), geometry.copy };
+    }
+
+    bool canReuseSample(const BackdropSample &sample, QRhiTexture *texture) const
+    {
+        return sample.output && sample == cachedSample
+            && sgTexture()->rhiTexture() == texture
+            && !sample.output->batchRenderer()->lastFlushRegion().isFull;
+    }
+
+    void rememberSample(const BackdropSample &sample, QRhiTexture *canvas,
+                        bool reused, bool drawn)
+    {
+        const auto *frame = canvasFrame();
+        cachedSample = drawn && (!frame || frame->valid) ? sample : BackdropSample{};
+        if (canvas && drawn) {
+            const QRect copied = reused ? QRect() : geometry.copy;
+            updateCopyInfo(copied.topLeft(), copied, canvas->pixelSize(), geometry.size, reused);
+        }
+    }
+
     void failGles(const char *reason)
     {
         glesReady = false;
@@ -1550,7 +1618,7 @@ private:
         glesReady = true;
     }
 
-    bool renderGles(QRhiTexture *ct, QRhiTexture *target, const QVector<QRect> &scissors)
+    bool renderGles(QRhiTexture *ct, QRhiTexture *target, const QVector<QRect> &scissors, bool reuse)
     {
         if (!ct || !gles)
             return false;
@@ -1565,7 +1633,7 @@ private:
                        geometry.density);
             if (!gles->render(renderData->rt.get(), frame))
                 return false;
-        } else {
+        } else if (!reuse) {
             auto *rhi = gles->rhi();
             QRhiCommandBuffer *cb = nullptr;
             if (rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess)
@@ -1581,7 +1649,8 @@ private:
         }
         if (sgTexture()->rhiTexture() != target)
             sgTexture()->setTexture(target);
-        doNotifyTextureChanged();
+        if (!reuse)
+            doNotifyTextureChanged();
         if (!contentNode)
             return true;
 
@@ -1656,7 +1725,7 @@ private:
     }
 
     void renderVulkan(QRhiTexture *currentTexture, QRhiTexture *backdropTexture,
-                      const QVector<QRect> &scissors) {
+                      const QVector<QRect> &scissors, bool reuse) {
         if (!vulkanReady || !vulkanResumeTarget)
             return;
         const bool hasRotation = geometry.resample;
@@ -1692,11 +1761,9 @@ private:
             return;
         }
 
-        if (vulkanDirect || (hasRotation && vulkanRotationDirect)) {
-            // No copy: either the effect chain samples the canvas image itself,
-            // or the rotation renderer samples it from its own offscreen pass.
-            // The outer pass must still be ended before that sampling runs;
-            // sampling an active color attachment is a feedback loop.
+        if (reuse || vulkanDirect || (hasRotation && vulkanRotationDirect)) {
+            // A cached texture can be sampled as-is. Direct sampling reads
+            // the canvas itself, so the outer pass must end first in all cases.
             if (WVulkanTrace::enabled()) {
                 qCDebug(lcWlRenderBuffer).noquote()
                     << QStringLiteral("VKTRACE event=blitter-pass node=%1 sequence=%2 phase=end-main commandBuffer=%3 current=%4 backdrop=%5 resume=%6 copy=0 rotationDirect=%7")
@@ -1857,7 +1924,8 @@ private:
         // layer.enabled + Shape.fillItem - which is what any window with
         // rounded corners uses - Qt only re-grabs on textureChanged, and the
         // blur would otherwise freeze on the first frame.
-        doNotifyTextureChanged();
+        if (!reuse)
+            doNotifyTextureChanged();
 
         if (!contentNode)
             return;
@@ -1938,6 +2006,7 @@ private:
     }
 
     void reset(bool notifyTexture = true) {
+        cachedSample = {};
         if (renderData)
             renderData->rt.reset();
 
@@ -1972,6 +2041,7 @@ private:
     }
 
     BackdropGeometry geometry;
+    BackdropSample cachedSample;
     QRect sampleRect;
     DataManagerPointer<GlesRenderer> gles;
     std::weak_ptr<GlesRenderer::Data> glesTexture;
@@ -2291,10 +2361,12 @@ bool WRenderBufferNode::contentHasClip() const
     return false;
 }
 
-void WRenderBufferNode::setTextureChangedCallback(TextureChangedNotifer callback, void *data)
+void WRenderBufferNode::setTextureChangedCallback(TextureChangedNotifer callback, void *data,
+                                                  QObject *context)
 {
     m_renderCallback = callback;
     m_callbackData = data;
+    m_callbackContext = context;
 }
 
 WOutputRenderWindow *WRenderBufferNode::renderWindow() const
@@ -2453,6 +2525,7 @@ int WRenderBufferNode::dumpTextures(QQuickWindow *window, const QString &dir,
                                                            info.expansion.right(), info.expansion.bottom()}},
             {QStringLiteral("sampleRect"), QJsonArray{info.sampleRect.x(), info.sampleRect.y(),
                                                       info.sampleRect.width(), info.sampleRect.height()}},
+            {QStringLiteral("reusedSnapshot"), info.reusedSnapshot},
             {QStringLiteral("scissors"), scissorsToJson(info.scissors)},
         };
         json.write(QJsonDocument(object).toJson(QJsonDocument::Compact));

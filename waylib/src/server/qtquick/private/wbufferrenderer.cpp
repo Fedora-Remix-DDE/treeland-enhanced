@@ -434,7 +434,8 @@ inline static QRect scaleToRect(const QRectF &s, qreal scale) {
                  (s.size() * scale).toSize());
 }
 
-bool WBufferRenderer::beginRender(wlr_buffer *target, WGlobal::ColorLoadPolicy mode)
+bool WBufferRenderer::beginRender(wlr_buffer *target, WGlobal::ColorLoadPolicy mode,
+                                  bool retainTargetBuffer)
 {
     Q_D(WBufferRenderer);
     Q_ASSERT(target);
@@ -463,7 +464,7 @@ bool WBufferRenderer::beginRender(wlr_buffer *target, WGlobal::ColorLoadPolicy m
         && d->batchRenderer->damageMode() != WSGBatchRenderer::Renderer::DamageMode::Full;
     const auto load = fullDraw ? WGlobal::ColorLoadPolicy::Clear : mode;
     auto rt = d->renderHelper->acquireRenderTarget(wd->renderControl, target, load,
-                                                   backdrop, depthStencil);
+                                                   backdrop, depthStencil, retainTargetBuffer);
     if (rt.isNull())
         return false;
 
@@ -1129,14 +1130,15 @@ QRhiRenderTarget *WBufferRenderer::currentVulkanBackdropResumeTarget() const
     return resume.isNull() ? nullptr : QQuickRenderTargetPrivate::get(&resume)->u.rhiRt;
 }
 
-void WBufferRenderer::invalidateRenderBuffers()
+void WBufferRenderer::invalidateRenderBuffers(bool markFullDamage)
 {
     Q_D(WBufferRenderer);
     if (d->renderHelper) {
         d->renderHelper->invalidateRenderBuffers();
         d->renderHelper->cleanupRetiredRenderResources();
     }
-    markFullDamage();
+    if (markFullDamage)
+        this->markFullDamage();
 }
 
 WAYLIB_SERVER_END_NAMESPACE

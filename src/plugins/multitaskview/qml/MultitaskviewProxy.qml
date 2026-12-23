@@ -141,28 +141,25 @@ Multitaskview {
             height: output.outputItem.height
             visible: output.source
 
-            Wallpaper {
-                id: wallpaper
-                output: outputPlacementItem.output.outputItem.output
-                workspace: root.desktop.workspace.current
-            }
-
-            ShaderEffectSource {
-                z: Multitaskview.Background
-                sourceItem: wallpaper
-                recursive: true
-                live: true
-                smooth: true
+            Item {
                 anchors.fill: parent
-                hideSource: visible
-            }
-
-            Blur {
                 z: Multitaskview.Background
-                anchors.fill: parent
-                effectConfig: root.desktop.config
-                opacity: root.taskviewVal
-                radiusEnabled: false
+                visible: !(workspaceAnimation.item?.visible ?? false)
+
+                Wallpaper {
+                    anchors.fill: parent
+                    smooth: true
+                    output: outputPlacementItem.output.outputItem.output
+                    workspace: root.desktop.workspace.current
+                }
+
+                Blur {
+                    z: 1
+                    anchors.fill: parent
+                    effectConfig: root.desktop.config
+                    opacity: root.taskviewVal
+                    radiusEnabled: false
+                }
             }
 
             Item {
@@ -226,45 +223,50 @@ Multitaskview {
                     }
                     z: Multitaskview.Background
                     Row {
+                        id: movingPages
                         spacing: root.desktop.workspace.animationController.refGap * workspaceAnimation.localFactor
                         x: -root.desktop.workspace.animationController.viewportPos * workspaceAnimation.localFactor
                         Repeater {
                             model: root.desktop.workspace.models
                             Item {
+                                id: workspacePage
                                 required property int index
                                 width: outputPlacementItem.output.outputItem.width
                                 height: outputPlacementItem.output.outputItem.height
-                                Wallpaper {
-                                    id: wallpaper2
-                                    output: outputPlacementItem.output.outputItem.output
-                                    workspace: root.desktop.workspace.modelAt(index)
-                                }
-
-                                ShaderEffectSource {
-                                    z: Multitaskview.Background
-                                    sourceItem: wallpaper2
-                                    recursive: true
-                                    live: true
-                                    smooth: true
+                                Loader {
                                     anchors.fill: parent
-                                    hideSource: visible
-                                }
+                                    // Preload one neighbouring page in either
+                                    // direction. Distant pages need no live
+                                    // wallpaper, blur or window snapshot.
+                                    active: movingPages.x + workspacePage.x > -2 * width
+                                        && movingPages.x + workspacePage.x < animationDelegate.width + width
+                                    sourceComponent: Item {
+                                        anchors.fill: parent
+                                        Wallpaper {
+                                            anchors.fill: parent
+                                            smooth: true
+                                            output: outputPlacementItem.output.outputItem.output
+                                            workspace: root.desktop.workspace.modelAt(workspacePage.index)
+                                        }
 
-                                Blur {
-                                    z: Multitaskview.Background
-                                    anchors.fill: parent
-                                    effectConfig: root.desktop.config
-                                    opacity: root.taskviewVal
-                                    radiusEnabled: false
-                                }
+                                        Blur {
+                                            z: 1
+                                            anchors.fill: parent
+                                            effectConfig: root.desktop.config
+                                            opacity: root.taskviewVal
+                                            radiusEnabled: false
+                                        }
 
-                                ShaderEffectSource {
-                                    x: outputPlacementItem.output.validRect.x
-                                    y: outputPlacementItem.output.validRect.y
-                                    width: outputPlacementItem.output.validRect.width
-                                    height: outputPlacementItem.output.validRect.height
-                                    hideSource: visible
-                                    sourceItem: wsDelegates.itemAt(index) ?? null
+                                        ShaderEffectSource {
+                                            z: 2
+                                            x: outputPlacementItem.output.validRect.x
+                                            y: outputPlacementItem.output.validRect.y
+                                            width: outputPlacementItem.output.validRect.width
+                                            height: outputPlacementItem.output.validRect.height
+                                            hideSource: visible
+                                            sourceItem: wsDelegates.itemAt(workspacePage.index) ?? null
+                                        }
+                                    }
                                 }
                             }
                         }

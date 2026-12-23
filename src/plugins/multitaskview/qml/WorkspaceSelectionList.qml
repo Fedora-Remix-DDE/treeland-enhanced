@@ -146,53 +146,32 @@ Item {
                     }
                     clip: true
 
-                    Wallpaper {
-                        id: wallpaper
-                        output: root.output.outputItem.output
-                        workspace: workspaceThumbDelegate.workspace
-                    }
-
-                    ShaderEffectSource {
-                        id: wallpaperSource
-                        sourceItem: wallpaper
+                    Item {
+                        id: thumbnail
                         anchors.fill: parent
-                        recursive: false
-                        hideSource: visible
-                        smooth: true
                         opacity: 0
-                    }
+                        layer.enabled: true
+                        layer.smooth: true
 
-                    Shape {
-                        anchors.fill: parent
-                        preferredRendererType: Shape.CurveRenderer
-                        ShapePath {
-                            strokeWidth: 0
-                            fillItem: wallpaperSource
-                            fillTransform: PlanarTransform.fromScale(content.width / wallpaper.width, content.height / wallpaper.height, 0, 0)
-                            PathRectangle {
-                                width: content.width
-                                height: content.height
-                                radius: workspaceThumbCornerRadius
-                            }
+                        Wallpaper {
+                            anchors.fill: parent
+                            output: root.output.outputItem.output
+                            workspace: workspaceThumbDelegate.workspace
+                            smooth: true
+                        }
+                        WorkspaceProxy {
+                            anchors.fill: parent
+                            workspace: workspaceThumbDelegate.workspace
+                            output: root.output
                         }
                     }
 
-                    WorkspaceProxy {
-                        id: wp
-                        workspace: workspaceThumbDelegate.workspace
-                        output: root.output
-                        opacity: 0
-                        smooth: true
-                        layer.enabled: true
-                    }
-
                     Shape {
                         anchors.fill: parent
                         preferredRendererType: Shape.CurveRenderer
                         ShapePath {
                             strokeWidth: 0
-                            fillItem: wp
-                            fillTransform: PlanarTransform.fromScale(content.width / wp.width, content.height / wp.height, 0, 0)
+                            fillItem: thumbnail
                             PathRectangle {
                                 width: content.width
                                 height: content.height

@@ -13,41 +13,54 @@ Item {
     height: output.outputItem.height
     clip: true
 
-    Repeater {
-        model: workspace
-        delegate: Loader {
-            id: loader
+    Item {
+        id: outputScene
+        width: root.output.outputItem.width
+        height: root.output.outputItem.height
 
-            required property SurfaceWrapper surface
-            required property int orderIndex
+        // Keep window positions in output coordinates. Scaling inside the
+        // item lets a thumbnail's layer be allocated at display size.
+        transform: Scale {
+            xScale: outputScene.width > 0 ? root.width / outputScene.width : 1
+            yScale: outputScene.height > 0 ? root.height / outputScene.height : 1
+        }
 
-            x: surface.x - output.outputItem.x
-            y: surface.y - output.outputItem.y
-            z: orderIndex
-            active: surface.ownsOutput === output
-                    && !surface.minimized
-            sourceComponent: SurfaceProxy {
-                surface: loader.surface
-                fullProxy: true
+        Repeater {
+            model: workspace
+            delegate: Loader {
+                id: loader
+
+                required property SurfaceWrapper surface
+                required property int orderIndex
+
+                x: surface.x - output.outputItem.x
+                y: surface.y - output.outputItem.y
+                z: orderIndex
+                active: surface.ownsOutput === output
+                        && !surface.minimized
+                sourceComponent: SurfaceProxy {
+                    surface: loader.surface
+                    fullProxy: true
+                }
             }
         }
-    }
-    Repeater {
-        model: root.workspace.workspaceManager.showOnAllWorkspaceModel
-        delegate: Loader {
-            id: allLoader
+        Repeater {
+            model: root.workspace.workspaceManager.showOnAllWorkspaceModel
+            delegate: Loader {
+                id: allLoader
 
-            required property SurfaceWrapper surface
-            required property int orderIndex
+                required property SurfaceWrapper surface
+                required property int orderIndex
 
-            x: surface.x - output.outputItem.x
-            y: surface.y - output.outputItem.y
-            z: orderIndex
-            active: surface.ownsOutput === output
-                    && !surface.minimized
-            sourceComponent: SurfaceProxy {
-                surface: allLoader.surface
-                fullProxy: true
+                x: surface.x - output.outputItem.x
+                y: surface.y - output.outputItem.y
+                z: orderIndex
+                active: surface.ownsOutput === output
+                        && !surface.minimized
+                sourceComponent: SurfaceProxy {
+                    surface: allLoader.surface
+                    fullProxy: true
+                }
             }
         }
     }

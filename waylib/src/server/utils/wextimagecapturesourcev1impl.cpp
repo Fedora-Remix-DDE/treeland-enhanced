@@ -445,6 +445,7 @@ void WExtImageCaptureSourceV1Impl::renderShm(wlr_ext_image_copy_capture_frame_v1
     if (!wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_WRITE,
                                           &data, &format, &stride)) {
         m_renderer->endRender();
+        m_renderer->invalidateRenderBuffers(false);
         m_lockedCaptureBuffer.reset();
         wlr_ext_image_copy_capture_frame_v1_fail(frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
         return;
@@ -453,6 +454,10 @@ void WExtImageCaptureSourceV1Impl::renderShm(wlr_ext_image_copy_capture_frame_v1
     const bool completed = m_renderer->render(bufferAgeDamage);
     wlr_buffer_end_data_ptr_access(buffer);
     m_renderer->endRender();
+    // The target is a caller-owned client buffer; drop the cached QRhi target
+    // through the deferred retirement path so its strong reference is released
+    // only after QRhi's native image views are gone.
+    m_renderer->invalidateRenderBuffers(false);
     if (!completed) {
         m_lockedCaptureBuffer.reset();
         wlr_ext_image_copy_capture_frame_v1_fail(frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
@@ -486,8 +491,9 @@ bool WExtImageCaptureSourceV1Impl::beginRender(wlr_ext_image_copy_capture_frame_
     // contents can be used.
     const auto mode = bufferAgeDamage.isFull ? WGlobal::ColorLoadPolicy::Clear
                                              : WGlobal::ColorLoadPolicy::Preserve;
-    if (!m_renderer->beginRender(buffer, mode)) {
+    if (!m_renderer->beginRender(buffer, mode, true)) {
         qCWarning(lcWlImageCapture) << "Cannot render the capture into the client buffer";
+        m_renderer->invalidateRenderBuffers(false);
         m_lockedCaptureBuffer.reset();
         wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
         return false;
@@ -501,6 +507,7 @@ void WExtImageCaptureSourceV1Impl::finishRender(wlr_ext_image_copy_capture_frame
 {
     const bool completed = m_renderer->render(bufferAgeDamage);
     m_renderer->endRender();
+    m_renderer->invalidateRenderBuffers(false);
     if (!completed) {
         m_lockedCaptureBuffer.reset();
         wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);

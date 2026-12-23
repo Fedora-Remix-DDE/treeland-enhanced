@@ -5,6 +5,7 @@
 #include "helper.h"
 #include "wbufferrenderer_p.h"
 #include "woutputviewport_p.h"
+#include "wrenderbuffernode_p.h"
 #include "wsgbatchrenderer_p.h"
 #include "private/wregionhighlightitem_p.h"
 #include "wsgviewport_p.h"
@@ -156,6 +157,28 @@ QImage toArgb32(const QImage &image)
 {
     return image.convertToFormat(QImage::Format_ARGB32);
 }
+
+class UnboundedRenderItem : public QQuickItem
+{
+public:
+    explicit UnboundedRenderItem(QQuickItem *parent)
+        : QQuickItem(parent)
+    {
+        setFlag(ItemHasContents);
+    }
+
+protected:
+    QSGNode *updatePaintNode(QSGNode *old, UpdatePaintNodeData *) override
+    {
+        class Node : public QSGRenderNode {
+            // rect() has no meaning without BoundedRectRendering.
+            QRectF rect() const override { return QRectF(0, 0, 16, 16); }
+            RenderingFlags flags() const override { return NoExternalRendering; }
+            void render(const RenderState *) override { }
+        };
+        return old ? old : new Node;
+    }
+};
 
 } // namespace
 
@@ -879,6 +902,7 @@ private Q_SLOTS:
     void blur_overSample_uncoverMatchesRerender_data();
     void blur_overSample_uncoverMatchesRerender();
     void blur_content_nestedScissors_clipsGap();
+    void blurSnapshot_reusesOnlyUnchangedSample();
     void highlight_hardwareCursorMoveRegion();
     void highlight_softwareLayerCursorMoveRegion();
     void highlight_softwareInlineCursorMoveRegion();
@@ -1277,6 +1301,97 @@ void WSGDamageDebugVisualTest::blur_overSample_uncoverMatchesRerender()
     // capture. The glass must match the frame from before that rect existed.
     QVERIFY(expectImagesMatch(full.buffer, uncovered.buffer,
                               "blur must not keep the front rect", true, QRegion(frostRect)));
+}
+
+void WSGDamageDebugVisualTest::blurSnapshot_reusesOnlyUnchangedSample()
+{
+    if (!usesTrackedPartialDamage())
+        QSKIP("snapshot reuse requires partial GPU redraws");
+
+    QVERIFY(resetPlainScene());
+    auto *frost = named("frostGlass");
+    auto *under = named("underGlass");
+    auto *over = named("overGlass");
+    QVERIFY(frost && under && over);
+    under->setVisible(true);
+    frost->setVisible(true);
+    over->setVisible(true);
+    QVERIFY(forceFullFlush());
+    const FrameSnap initial = captureOutput(false);
+    QVERIFY(initial.valid);
+
+    WRenderBufferNode *blitter = nullptr;
+    for (auto *node : WRenderBufferNode::liveNodes()) {
+        if (node->debugItem() == frost) {
+            blitter = node;
+            break;
+        }
+    }
+    QVERIFY(blitter);
+    QVERIFY(blitter->copyInfo().valid);
+    QVERIFY(!blitter->copyInfo().copyRect.isEmpty());
+    QVERIFY(!blitter->copyInfo().reusedSnapshot);
+
+    over->setX(over->x() + 8);
+    const FrameSnap foreground = captureOutput(false);
+    QVERIFY(foreground.valid);
+    QVERIFY(blitter->copyInfo().reusedSnapshot);
+    QVERIFY(blitter->copyInfo().copyRect.isEmpty());
+    QVERIFY(forceFullFlush());
+    const FrameSnap freshForeground = captureOutput(false);
+    QVERIFY(freshForeground.valid);
+    QVERIFY(expectImagesMatch(foreground.buffer, freshForeground.buffer, "cached backdrop"));
+
+    under->setProperty("color", QColor("#00e800"));
+    const FrameSnap background = captureOutput(false);
+    QVERIFY(background.valid);
+    QVERIFY(!blitter->copyInfo().reusedSnapshot);
+    QVERIFY(regionDiffCount(foreground.buffer, background.buffer, outputRect(frost), kRgbTolerance) > 0);
+    QVERIFY(forceFullFlush());
+    const FrameSnap freshBackground = captureOutput(false);
+    QVERIFY(freshBackground.valid);
+    QVERIFY(expectImagesMatch(background.buffer, freshBackground.buffer, "updated backdrop"));
+
+    {
+        UnboundedRenderItem uncertain(m_scene);
+        uncertain.setSize(m_scene->size());
+        QVERIFY(captureOutput(false).valid);
+        over->setY(over->y() + 8);
+        const FrameSnap uncertainFrame = captureOutput(false);
+        QVERIFY(uncertainFrame.valid);
+        QVERIFY(!blitter->copyInfo().reusedSnapshot);
+        QVERIFY(forceFullFlush());
+        const FrameSnap fresh = captureOutput(false);
+        QVERIFY(fresh.valid);
+        QVERIFY(expectImagesMatch(uncertainFrame.buffer, fresh.buffer, "unbounded node backdrop"));
+    }
+
+    // Simulate an output invalidation during a frame with foreground damage.
+    connect(m_window, &QQuickWindow::afterRendering, m_window,
+            &WOutputRenderWindow::invalidateOutputContents, Qt::SingleShotConnection);
+    over->setY(over->y() + 8);
+    captureOutput(false);
+    QVERIFY(m_window->frameRenderingFailed());
+    const FrameSnap recovered = captureOutput(false);
+    QVERIFY(recovered.valid);
+    QVERIFY(recovered.full);
+    QVERIFY(!blitter->copyInfo().reusedSnapshot);
+    QVERIFY(forceFullFlush());
+    const FrameSnap freshRecovered = captureOutput(false);
+    QVERIFY(freshRecovered.valid);
+    QVERIFY(expectImagesMatch(recovered.buffer, freshRecovered.buffer, "repaint after invalidation"));
+
+    // Settle the new output mapping and move the sample to a fractional
+    // pixel origin, which requires resampling instead of a rectangular copy.
+    QVERIFY(applyViewportTransform(0, 1.0, WOutput::Normal, 1.25f));
+    frost->setX(frost->x() + 0.37);
+    const FrameSnap scaled = captureOutput(false);
+    QVERIFY(scaled.valid);
+    QVERIFY(!blitter->copyInfo().reusedSnapshot);
+    QVERIFY(forceFullFlush());
+    const FrameSnap freshScaled = captureOutput(false);
+    QVERIFY(freshScaled.valid);
+    QVERIFY(expectImagesMatch(scaled.buffer, freshScaled.buffer, "rescaled backdrop"));
 }
 
 void WSGDamageDebugVisualTest::highlight_hardwareCursorMoveRegion()

@@ -1254,6 +1254,7 @@ struct Renderer::DamageTree
     // frame's setDamage() already ran. Keep the request until the next
     // setDamage() consumes it, and wake the registered viewports meanwhile.
     bool fullRequested = false;
+    quint64 backdropSceneRevision = 0;
     bool scissorEnabled = false;
     // A preserved render target still needs its damaged area cleared before
     // drawing, including when renderRegion covers the whole target.
@@ -1361,10 +1362,10 @@ struct Renderer::DamageTree
         if (!sg)
             return false;
         if (sg->type() == QSGNode::RenderNodeType) {
-            // rect() is virtual; covers WRenderBufferNode too. An empty rect
-            // promises nothing about the raster extent (e.g. the surface
-            // footprint node), so it is unbounded, not empty.
-            return !static_cast<QSGRenderNode*>(sg)->rect().isEmpty();
+            const auto *node = static_cast<QSGRenderNode *>(sg);
+            return !node->rect().isEmpty()
+                && (dynamic_cast<const WRenderBufferNode *>(node)
+                    || node->flags().testFlag(QSGRenderNode::BoundedRectRendering));
         }
         if (sg->type() != QSGNode::GeometryNodeType)
             return true;
@@ -1884,6 +1885,7 @@ struct Renderer::DamageTree
         // would overwrite these regions. Also mark every registered viewport
         // full so the next inspection actually schedules that frame.
         fullRequested = true;
+        ++backdropSceneRevision;
         tracker.markViewportsFull();
     }
 
@@ -2511,6 +2513,37 @@ const WDamageRegion &Renderer::lastFlushRegion() const
         return s_full;
     }
     return m_damageTree->lastFlushRegion();
+}
+
+bool Renderer::isBackdropRenderNode(const QSGRenderNode *node) const
+{
+    if (!m_damageTree)
+        return false;
+    auto *damage = m_damageTree->damageOf(node);
+    return damage && damage->toBackdrop();
+}
+
+Renderer::BackdropRevision Renderer::backdropRevision(const QSGRenderNode *node,
+                                                      const QRect &sampleScissor) const
+{
+    if (!clipsDrawToDamage() || !isCompositorOutputPass()
+        || !m_damageTree->unknownBounds.isEmpty() || !m_nestedScissors.isEmpty()
+        || !viewportRect().contains(sampleScissor))
+        return {};
+    auto *damage = m_damageTree->damageOf(node);
+    auto *backdrop = damage ? damage->toBackdrop() : nullptr;
+    if (!backdrop || backdrop->isWorldDataDirty())
+        return {};
+    // A scissored redraw can omit part of the sample under opaque foreground.
+    // Such a copy can contain old canvas pixels and must not outlive this pass.
+    if (m_damageTree->scissorEnabled) {
+        WPixmanRegion missing(sampleScissor);
+        for (const QRect &scissor : m_damageTree->nativeScissors)
+            missing -= scissor;
+        if (!missing.isEmpty())
+            return {};
+    }
+    return { backdrop->id(), backdrop->sampleRevision(), m_damageTree->backdropSceneRevision };
 }
 
 WSGDamageTracker *Renderer::damageTracker() const
@@ -5931,7 +5964,8 @@ bool Renderer::prepareDamageClear()
         m_damageClear.srb = bindings.release();
     }
 
-    if (!m_damageClear.ps || m_damageClear.rpDesc != renderTarget().rpDesc) {
+    const auto damageClearFormat = renderTarget().rpDesc->serializedFormat();
+    if (!m_damageClear.ps || m_damageClear.rpDescFormat != damageClearFormat) {
         delete m_damageClear.ps;
         m_damageClear.ps = nullptr;
         auto *ps = m_rhi->newGraphicsPipeline();
@@ -5954,7 +5988,7 @@ bool Renderer::prepareDamageClear()
             return false;
         }
         m_damageClear.ps = ps;
-        m_damageClear.rpDesc = renderTarget().rpDesc;
+        m_damageClear.rpDescFormat = damageClearFormat;
     }
 
     QMatrix4x4 identity;

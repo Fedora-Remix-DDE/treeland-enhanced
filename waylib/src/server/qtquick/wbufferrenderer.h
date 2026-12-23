@@ -80,7 +80,8 @@ public:
     QRhiRenderTarget *currentVulkanBackdropResumeTarget() const;
     bool isColorPreserved() const;
 
-    bool beginRender(wlr_buffer *target, WGlobal::ColorLoadPolicy mode);
+    bool beginRender(wlr_buffer *target, WGlobal::ColorLoadPolicy mode,
+                     bool retainTargetBuffer = false);
     bool render(const WDamageRegion &bufferAgeDamage = WDamageRegion(true));
     virtual void endRender();
     void discardRender();
@@ -90,7 +91,7 @@ public:
     bool isDirty() const;
     WDamageRegion damage() const;
     void markFullDamage();
-    void invalidateRenderBuffers();
+    void invalidateRenderBuffers(bool markFullDamage = true);
 
     bool isTextureProvider() const override;
     QSGTextureProvider *textureProvider() const override;

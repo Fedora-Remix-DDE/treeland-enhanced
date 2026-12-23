@@ -582,6 +582,10 @@ void WSGDamageNode::updateWorld(const QMatrix4x4 &parentWorld,
                     fresh -= committed().bounds;
                 source += fresh;
             }
+            // This survives subsequent settles and renders of other viewports.
+            // A clean latest frame alone cannot prove an older sample is valid.
+            if (localGeometryDirty || !source.isEmpty())
+                ++backdrop->m_sampleRevision;
             if (!source.isEmpty()) {
                 extra = expandedBackdropDamage(backdrop, source);
                 backdropDamage += source & WPixmanRegion(bounds);

@@ -521,10 +521,15 @@ public:
     {
         return m_recopyExpansion;
     }
+
+    quint64 sampleRevision() const { return m_sampleRevision; }
+
 private:
+    friend class WSGDamageNode;
     friend class WSGDamageTracker;
     friend class WSGDamageNodeTestAccess;
     QMargins m_recopyExpansion;
+    quint64 m_sampleRevision = 0;
 };
 
 class WSGDamageNodeTestAccess

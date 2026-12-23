@@ -33,6 +33,10 @@ T *createUserConfig(uint uid, const QString &name, const QString &subpath, QObje
                                  QStringLiteral("org.deepin.dde.treeland"),
                                  subpath,
                                  parent);
+    if (!config) {
+        delete backend;
+        return nullptr;
+    }
     QObject::connect(config,
                      &T::configInitializeSucceed,
                      backend,
@@ -44,6 +48,43 @@ T *createUserConfig(uint uid, const QString &name, const QString &subpath, QObje
 QString configSubpath(const QString &name)
 {
     return QStringLiteral("/") + name;
+}
+
+constexpr qsizetype kMaxAppIdLength = 255;
+constexpr qsizetype kMaxAppConfigCacheSize = 4096;
+
+bool isValidAppId(const QString &appId)
+{
+    if (appId.isEmpty() || appId.size() > kMaxAppIdLength)
+        return false;
+    if (appId == QLatin1String(".") || appId == QLatin1String(".."))
+        return false;
+
+    for (const QChar ch : appId) {
+        const ushort code = ch.unicode();
+        const bool allowed =
+            (code >= 'a' && code <= 'z')
+            || (code >= 'A' && code <= 'Z')
+            || (code >= '0' && code <= '9')
+            || code == '.'
+            || code == '_'
+            || code == '-';
+        if (!allowed)
+            return false;
+    }
+    return true;
+}
+
+bool validateAppId(const QString &appId, const char *caller)
+{
+    if (isValidAppId(appId))
+        return true;
+
+    // Keep malformed or hostile client appIds out of DConfig subpaths and cap
+    // the warning payload so an oversized id cannot flood the log.
+    qCWarning(lcTlConfig) << caller << "rejected invalid appId"
+                           << appId.left(64) << "length" << appId.size();
+    return false;
 }
 
 } // namespace
@@ -201,30 +242,51 @@ OutputConfig *DConfigManager::outputConfig(const QString &outputName)
 
 AppUserConfig *DConfigManager::appUserConfig(uint uid, const QString &appId)
 {
-    if (appId.isEmpty()) {
+    if (!validateAppId(appId, "appUserConfig"))
         return nullptr;
-    }
 
-    auto &configs = m_appUserConfigs[uid];
-    if (auto *config = configs.value(appId)) {
-        return config;
+    auto userIt = m_appUserConfigs.find(uid);
+    if (userIt != m_appUserConfigs.end()) {
+        if (auto *config = userIt->value(appId)) {
+            return config;
+        }
+        if (userIt->size() >= kMaxAppConfigCacheSize) {
+            qCWarning(lcTlConfig) << "appUserConfig cache full for UID" << uid
+                                   << "; rejecting new appId" << appId.left(64);
+            return nullptr;
+        }
+    } else {
+        userIt = m_appUserConfigs.insert(uid, {});
     }
 
     auto *config = createUserConfig<AppUserConfig>(
         uid, QStringLiteral("org.deepin.dde.treeland.user.app"), configSubpath(appId), this);
-    configs.insert(appId, config);
+    if (!config) {
+        qCWarning(lcTlConfig) << "Failed to create appUserConfig for" << appId.left(64)
+                              << "and UID" << uid;
+        return nullptr;
+    }
+    userIt->insert(appId, config);
     return config;
 }
 
 AppConfig *DConfigManager::appConfig(const QString &appId)
 {
-    if (appId.isEmpty())
+    if (!validateAppId(appId, "appConfig"))
         return nullptr;
     if (auto *config = m_appConfigs.value(appId))
         return config;
+    if (m_appConfigs.size() >= kMaxAppConfigCacheSize) {
+        qCWarning(lcTlConfig) << "appConfig cache full; rejecting new appId" << appId.left(64);
+        return nullptr;
+    }
 
     auto *config = AppConfig::create(QStringLiteral("org.deepin.dde.treeland"),
                                      configSubpath(appId), this);
+    if (!config) {
+        qCWarning(lcTlConfig) << "Failed to create appConfig for" << appId.left(64);
+        return nullptr;
+    }
     m_appConfigs.insert(appId, config);
     return config;
 }
