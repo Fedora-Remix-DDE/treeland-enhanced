@@ -99,6 +99,8 @@ public:
     QQuickItem *container = nullptr;
     mutable BlitTextureProvider *tp = nullptr;
     int damageExpansion = 0;
+    int contentRevision = 0;
+    bool contentChanged = false;
     QVariantMap vulkanBlurConfig;
     WVulkanBlurParams vulkanBlurParams;
 };
@@ -266,6 +268,22 @@ void WRenderBufferBlitter::setDamageExpansion(int px)
     Q_EMIT damageExpansionChanged();
 }
 
+int WRenderBufferBlitter::contentRevision() const
+{
+    return d_func()->contentRevision;
+}
+
+void WRenderBufferBlitter::setContentRevision(int revision)
+{
+    W_D(WRenderBufferBlitter);
+    if (d->contentRevision == revision)
+        return;
+    d->contentRevision = revision;
+    d->contentChanged = true;
+    update();
+    Q_EMIT contentRevisionChanged();
+}
+
 static WVulkanBlurParams parseVulkanBlurParams(const QVariantMap &map)
 {
     WVulkanBlurParams params;
@@ -344,6 +362,12 @@ QSGNode *WRenderBufferBlitter::updatePaintNode(QSGNode *oldNode, [[maybe_unused]
         node->resize(size());
         node->setDamageExpansion(d->damageExpansion);
         node->setVulkanBlurParams(d->vulkanBlurParams);
+        // The effect subtree is drawn by the blitter's inline renderer.
+        // Its source and geometry can stay unchanged when its pixels change.
+        if (d->contentChanged) {
+            node->markDirty(QSGNode::DirtyForceUpdate);
+            d->contentChanged = false;
+        }
         return node;
     }
 
@@ -358,6 +382,7 @@ QSGNode *WRenderBufferBlitter::updatePaintNode(QSGNode *oldNode, [[maybe_unused]
     node->resize(size());
     node->setDamageExpansion(d->damageExpansion);
     node->setVulkanBlurParams(d->vulkanBlurParams);
+    d->contentChanged = false;
     onTextureChanged(node, d);
 
     return node;

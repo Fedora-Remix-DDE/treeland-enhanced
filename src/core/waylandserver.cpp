@@ -638,6 +638,10 @@ void WaylandServer::init(uint initialUid)
     Q_ASSERT(m_config);
 
     m_shellHandler = new ShellHandler(m_rootSurfaceContainer, server());
+    connect(m_shellHandler,
+            &ShellHandler::surfaceWrapperAdded,
+            this,
+            [this](SurfaceWrapper *) { refreshLaunchpadVisibility(); });
     connect(configManager, &DConfigManager::configReady,
             this, &WaylandServer::applyCurrentUserConfig);
 
@@ -845,9 +849,192 @@ WXdgOutputManager *WaylandServer::xwaylandOutputManager() const
     return m_outputManager->xwaylandOutputManager();
 }
 
-void WaylandServer::setLaunchpadMapped(WOutput *output, bool mapped)
+QSet<WOutput *> WaylandServer::activeLaunchpadOutputs() const
 {
-    Q_EMIT launchpadMappedChanged(output, mapped);
+    QSet<WOutput *> outputs;
+    for (auto it = m_launchpadCovers.cbegin(); it != m_launchpadCovers.cend(); ++it) {
+        if (!it.key() || !it.value())
+            continue;
+        if (WOutput *output = it.value()->output())
+            outputs.insert(output);
+    }
+    return outputs;
+}
+
+bool WaylandServer::isOutputCoveredByLaunchpad(const Output *output,
+                                               const Session *session) const
+{
+    if (!output || !output->output())
+        return false;
+    for (auto it = m_launchpadCovers.cbegin(); it != m_launchpadCovers.cend(); ++it) {
+        const SurfaceWrapper *owner = it.key();
+        const Output *coverOutput = it.value();
+        if (!owner || coverOutput != output || coverOutput->output() != output->output())
+            continue;
+        if (owner->session() == session || !owner->session() || !session)
+            return true;
+    }
+    return false;
+}
+
+bool WaylandServer::isSurfaceHiddenByLaunchpad(const SurfaceWrapper *surface) const
+{
+    if (!surface || m_launchpadCovers.isEmpty())
+        return false;
+    switch (surface->type()) {
+    case SurfaceWrapper::Type::Layer:
+    case SurfaceWrapper::Type::LockScreen:
+    case SurfaceWrapper::Type::SplashScreen:
+        return false;
+    default:
+        break;
+    }
+
+    // Only workspace content and its transient popups are suppressed; shell
+    // layer surfaces (dock, panels, desktop icons) keep their own policy.
+    const SurfaceWrapper *workspaceSurface = nullptr;
+    for (const SurfaceWrapper *candidate = surface; candidate;
+         candidate = candidate->parentSurface()) {
+        if (qobject_cast<Workspace *>(candidate->container())) {
+            workspaceSurface = candidate;
+            break;
+        }
+    }
+    if (!workspaceSurface)
+        return false;
+
+    QList<WOutput *> outputs = workspaceSurface->outputs();
+    if (outputs.isEmpty() && workspaceSurface->ownsOutput()
+        && workspaceSurface->ownsOutput()->output()) {
+        outputs.append(workspaceSurface->ownsOutput()->output());
+    }
+    if (outputs.isEmpty())
+        return false;
+
+    const Session *session = workspaceSurface->session();
+    for (WOutput *output : std::as_const(outputs)) {
+        Output *wrapper = getOutput(output);
+        if (!wrapper || !isOutputCoveredByLaunchpad(wrapper, session))
+            return false;
+    }
+    return true;
+}
+
+void WaylandServer::removeLaunchpadOutput(Output *output)
+{
+    if (!output)
+        return;
+    bool removed = false;
+    for (auto it = m_launchpadCovers.begin(); it != m_launchpadCovers.end();) {
+        if (it.value() == output) {
+            it = m_launchpadCovers.erase(it);
+            removed = true;
+        } else {
+            ++it;
+        }
+    }
+    if (removed)
+        refreshLaunchpadVisibility();
+}
+
+void WaylandServer::setLaunchpadMapped(SurfaceWrapper *owner, Output *output, bool mapped)
+{
+    if (!owner)
+        return;
+
+    if (mapped) {
+        if (!output)
+            output = owner->ownsOutput();
+        if (!output) {
+            if (!m_launchpadCovers.contains(owner))
+                return;
+            mapped = false;
+        }
+    }
+
+    if (mapped) {
+        auto it = m_launchpadCovers.find(owner);
+        if (it != m_launchpadCovers.end() && it.value() == output)
+            return;
+
+        const QSet<WOutput *> oldOutputs = activeLaunchpadOutputs();
+        if (it == m_launchpadCovers.end()) {
+            m_launchpadCovers.insert(owner, output);
+        } else {
+            it.value() = output;
+        }
+        if (!m_launchpadWatchedOwners.contains(owner)) {
+            m_launchpadWatchedOwners.insert(owner);
+            QObject::connect(owner, &QObject::destroyed, this, [this, owner] {
+                m_launchpadWatchedOwners.remove(owner);
+                if (m_launchpadCovers.remove(owner) > 0)
+                    refreshLaunchpadVisibility();
+            });
+        }
+        if (!m_launchpadWatchedOutputs.contains(output)) {
+            m_launchpadWatchedOutputs.insert(output);
+            QObject::connect(output, &QObject::destroyed, this, [this, output] {
+                m_launchpadWatchedOutputs.remove(output);
+                removeLaunchpadOutput(output);
+            });
+        }
+        const QSet<WOutput *> newOutputs = activeLaunchpadOutputs();
+        for (WOutput *woutput : newOutputs) {
+            if (!oldOutputs.contains(woutput))
+                Q_EMIT launchpadMappedChanged(woutput, true);
+        }
+        for (WOutput *woutput : oldOutputs) {
+            if (!newOutputs.contains(woutput))
+                Q_EMIT launchpadMappedChanged(woutput, false);
+        }
+    } else {
+        if (!m_launchpadCovers.contains(owner))
+            return;
+        const QSet<WOutput *> oldOutputs = activeLaunchpadOutputs();
+        m_launchpadCovers.remove(owner);
+        const QSet<WOutput *> newOutputs = activeLaunchpadOutputs();
+        for (WOutput *woutput : newOutputs) {
+            if (!oldOutputs.contains(woutput))
+                Q_EMIT launchpadMappedChanged(woutput, true);
+        }
+        for (WOutput *woutput : oldOutputs) {
+            if (!newOutputs.contains(woutput))
+                Q_EMIT launchpadMappedChanged(woutput, false);
+        }
+    }
+
+    refreshLaunchpadVisibility();
+}
+
+void WaylandServer::refreshLaunchpadVisibility(SurfaceWrapper *surface)
+{
+    if (!m_rootSurfaceContainer)
+        return;
+
+    bool pruned = false;
+    for (auto it = m_launchpadCovers.begin(); it != m_launchpadCovers.end();) {
+        if (!it.key() || !it.value() || !it.value()->output()) {
+            it = m_launchpadCovers.erase(it);
+            pruned = true;
+        } else {
+            ++it;
+        }
+    }
+    if (pruned && surface)
+        surface = nullptr;
+
+    if (surface) {
+        if (!surface->isAboutToRemove())
+            surface->setHideByLaunchpad(isSurfaceHiddenByLaunchpad(surface));
+        return;
+    }
+
+    const auto surfaces = m_rootSurfaceContainer->surfaces();
+    for (SurfaceWrapper *candidate : surfaces) {
+        if (!candidate || candidate->isAboutToRemove())
+            continue;
+        candidate->setHideByLaunchpad(isSurfaceHiddenByLaunchpad(candidate));
+    }
 }
 
 void WaylandServer::showDesktop(WOutput *output)

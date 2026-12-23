@@ -74,6 +74,7 @@ SurfaceWrapper::SurfaceWrapper(QmlEngine *qmlEngine,
     , m_wrapperAboutToRemove(false)
     , m_isProxy(false)
     , m_hideByWorkspace(false)
+    , m_hideByLaunchpad(false)
     , m_hideByshowDesk(true)
     , m_hideByLockScreen(false)
     , m_confirmHideByLockScreen(false)
@@ -116,6 +117,7 @@ SurfaceWrapper::SurfaceWrapper(SurfaceWrapper *original, QQuickItem *parent)
     , m_wrapperAboutToRemove(false)
     , m_isProxy(true)
     , m_hideByWorkspace(false)
+    , m_hideByLaunchpad(false)
     , m_hideByshowDesk(true)
     , m_hideByLockScreen(false)
     , m_confirmHideByLockScreen(false)
@@ -200,6 +202,7 @@ SurfaceWrapper::SurfaceWrapper(QmlEngine *qmlEngine,
     , m_wrapperAboutToRemove(false)
     , m_isProxy(false)
     , m_hideByWorkspace(false)
+    , m_hideByLaunchpad(false)
     , m_hideByshowDesk(true)
     , m_hideByLockScreen(false)
     , m_confirmHideByLockScreen(false)
@@ -291,6 +294,7 @@ void SurfaceWrapper::invalidate()
     if (m_session && !m_isProxy)
         m_session->unregisterWindow(this);
     m_wrapperAboutToRemove = true;
+    syncLaunchpadMapped(false);
     Q_EMIT aboutToBeInvalidated();
 
     // Drop any pending window transition rect so it cannot be consumed later by
@@ -366,6 +370,7 @@ SurfaceWrapper::~SurfaceWrapper()
         delete m_windowAnimation;
         m_windowAnimation = nullptr;
     }
+    syncLaunchpadMapped(false);
     if (m_coverContent) {
         delete m_coverContent;
         m_coverContent = nullptr;
@@ -1387,6 +1392,11 @@ void SurfaceWrapper::setOwnsOutput(Output *newOwnsOutput)
         m_ownsOutput->addSurface(this);
     }
 
+    if (m_launchpadPresentationMapped) {
+        if (auto *server = WaylandServer::instance())
+            server->setLaunchpadMapped(this, m_ownsOutput, m_ownsOutput != nullptr);
+    }
+
     Q_EMIT ownsOutputChanged();
 }
 
@@ -1961,7 +1971,8 @@ bool SurfaceWrapper::shouldBeVisible(bool ignoreShowDesktop) const
     const bool splash = m_prelaunchSplash
         && (m_type == Type::SplashScreen || m_prelaunchSplash->isVisible());
     const bool hasInputPopupParent = (m_type != Type::InputPopup || m_parentSurface != nullptr);
-    return m_renderingEnabled && !m_hideByWorkspace && !isMinimized() && (mapped || splash)
+    return m_renderingEnabled && !m_hideByWorkspace && !m_hideByLaunchpad
+        && !isMinimized() && (mapped || splash)
         && m_socketEnabled && (ignoreShowDesktop || m_hideByshowDesk) && !m_confirmHideByLockScreen
         && hasInputPopupParent;
 }
@@ -2601,6 +2612,7 @@ void SurfaceWrapper::onMappedChanged()
 
     Q_ASSERT(surface());
     bool mapped = surface()->mapped() && !m_hideByLockScreen;
+    syncLaunchpadMapped(mapped);
 
     if (!m_isProxy) {
         if (mapped) {
@@ -3611,6 +3623,8 @@ void SurfaceWrapper::setContainer(SurfaceContainer *newContainer)
     if (m_container == newContainer)
         return;
     m_container = newContainer;
+    if (auto *server = WaylandServer::instance())
+        server->refreshLaunchpadVisibility(this);
     Q_EMIT containerChanged();
 }
 
@@ -3780,6 +3794,32 @@ void SurfaceWrapper::setHideByWorkspace(bool hide)
     updateVisible();
 }
 
+bool SurfaceWrapper::hideByLaunchpad() const
+{
+    return m_hideByLaunchpad;
+}
+
+void SurfaceWrapper::setHideByLaunchpad(bool hide)
+{
+    if (m_hideByLaunchpad == hide)
+        return;
+
+    m_hideByLaunchpad = hide;
+    updateVisible();
+}
+
+void SurfaceWrapper::syncLaunchpadMapped(bool mapped)
+{
+    if (m_isProxy || !isLaunchpad())
+        return;
+    if (m_launchpadPresentationMapped == mapped)
+        return;
+
+    m_launchpadPresentationMapped = mapped;
+    if (auto *server = WaylandServer::instance())
+        server->setLaunchpadMapped(this, m_ownsOutput, mapped);
+}
+
 bool SurfaceWrapper::alwaysOnTop() const
 {
     return m_surfaceRole == SurfaceRole::AlwaysOnTop;
@@ -3907,12 +3947,14 @@ bool SurfaceWrapper::coverEnabled() const
 void SurfaceWrapper::setCoverEnabled(bool coverEnabled)
 {
     if (m_coverContent && !coverEnabled) {
+        syncLaunchpadMapped(false);
         m_coverContent->setVisible(false);
         m_coverContent->deleteLater();
         m_coverContent = nullptr;
     } else if (coverEnabled && !m_coverContent) {
         m_coverContent = m_engine->createLaunchpadCover(this, m_ownsOutput, container());
         m_coverContent->setVisible(isVisible());
+        syncLaunchpadMapped(surface() && surface()->mapped() && !m_hideByLockScreen);
     }
 
     Q_EMIT coverEnabledChanged();

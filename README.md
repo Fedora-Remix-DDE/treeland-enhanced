@@ -17,6 +17,7 @@ Core build dependencies:
 Recommended runtime dependencies:
 
 - [ddm](https://github.com/linuxdeepin/ddm): A display manager optimized for multiple users
+- Qt 6 Qt5Compat QML module (`Qt5Compat.GraphicalEffects`), required at runtime by DTK QML imports (for example `org.deepin.dtk`'s `ColorOverlay`)
 
 ## Building
 

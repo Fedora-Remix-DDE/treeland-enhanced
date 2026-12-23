@@ -494,6 +494,7 @@ public:
 
     bool coverEnabled() const;
     void setCoverEnabled(bool enabled);
+    bool hideByLaunchpad() const;
 
     bool socketEnabled() const;
     void setXwaylandPositionFromSurface(bool value);
@@ -670,6 +671,8 @@ private:
     void updateBoundingRect();
     void updateVisible();
     bool shouldBeVisible(bool ignoreShowDesktop = false) const;
+    void setHideByLaunchpad(bool hide);
+    void syncLaunchpadMapped(bool mapped);
     void setRenderingEnabled(bool enabled);
     void syncRenderingState();
     void suspendAnimations();
@@ -785,6 +788,7 @@ private:
     // the previous one timed out.
     quint64 m_deferredRestoreSerial = 0;
     QPointer<QQuickItem> m_coverContent;
+    bool m_launchpadPresentationMapped = false;
     QPointer<QQuickItem> m_prelaunchSplash; // Pre-launch splash item
     QList<WOutput *> m_prelaunchOutputs;    // Outputs for pre-launch splash
     OutputsDiagnostics m_outputsDiagnostics;
@@ -864,6 +868,7 @@ private:
     uint m_wrapperAboutToRemove : 1;
     uint m_isProxy : 1;
     uint m_hideByWorkspace : 1;
+    uint m_hideByLaunchpad : 1;
     uint m_hideByshowDesk : 1;
     uint m_hideByLockScreen : 1;
     uint m_confirmHideByLockScreen : 1;

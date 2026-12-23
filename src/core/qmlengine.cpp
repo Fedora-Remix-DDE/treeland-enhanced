@@ -81,14 +81,18 @@ QQuickItem *QmlEngine::createComponent(QQmlComponent &component,
     if (!context)
         context = rootContext();
     auto *obj = component.beginCreate(context);
-    if (!obj)
-        qCFatal(lcTlQml) << "Can't create component:" << component.errorString();
+    if (!obj) {
+        qCFatal(lcTlQml) << "Failed to create QML component" << component.url().toString()
+                         << ":" << component.errorString();
+    }
     if (!properties.isEmpty()) {
         component.setInitialProperties(obj, properties);
     }
     auto item = qobject_cast<QQuickItem *>(obj);
     if (!item) {
-        qCFatal(lcTlQml) << "Can't create component:" << component.errorString();
+        qCFatal(lcTlQml) << "QML component" << component.url().toString()
+                         << "did not produce a QQuickItem"
+                         << "object" << obj << ":" << component.errorString();
     }
     QQmlEngine::setObjectOwnership(item, QQmlEngine::objectOwnership(parent));
     item->setParent(parent);
@@ -126,7 +130,9 @@ QObject *QmlEngine::createWindowMenu(QObject *parent)
         context = rootContext();
     auto *obj = windowMenuComponent.beginCreate(context);
     if (!obj) {
-        qCFatal(lcTlQml) << "Can't create WindowMenu:" << windowMenuComponent.errorString();
+        qCFatal(lcTlQml) << "Failed to create QML component"
+                         << windowMenuComponent.url().toString() << ":"
+                         << windowMenuComponent.errorString();
     }
     obj->setParent(parent);
     windowMenuComponent.completeCreate();

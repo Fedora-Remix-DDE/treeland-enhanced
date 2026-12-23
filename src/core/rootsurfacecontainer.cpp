@@ -632,6 +632,8 @@ void RootSurfaceContainer::updateSurfaceOutputs(SurfaceWrapper *surface,
 
     if (auto *ws = WaylandServer::instance()->workspace())
         ws->updateSurfaceOwnsOutput(surface);
+    if (auto *server = WaylandServer::instance())
+        server->refreshLaunchpadVisibility(surface);
 }
 
 void RootSurfaceContainer::ensureSurfaceNormalPositionValid(SurfaceWrapper *surface)

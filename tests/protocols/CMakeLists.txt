@@ -77,6 +77,7 @@ add_subdirectory(treeland-wine-window-management-unstable-v1)
 # No protocol XML: drives Workspace::updateSurfaceOwnsOutput() through the
 # production geometry-change path with two headless outputs.
 add_subdirectory(treeland-workspace-owns-output)
+add_subdirectory(launchpad-workspace-hidden)
 
 # --- Standard wayland-protocols (1.49) served by Treeland ---
 add_subdirectory(wayland-alpha-modifier-v1)

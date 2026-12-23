@@ -28,8 +28,10 @@
 #include <wxdgdialogmanagerv1.h>
 #include <wxdgtopleveltagmanager.h>
 
+#include <QHash>
 #include <QList>
 #include <QMap>
+#include <QSet>
 #include <QEvent>
 
 #include <memory>
@@ -275,7 +277,13 @@ public:
     ShowDesktop::State showDesktopState() const;
     void setShowDesktopState(ShowDesktop::State state);
 
-    Q_INVOKABLE void setLaunchpadMapped(WOutput *output, bool mapped);
+    // Tracks the launchpad-cover presentation per owning wrapper/output.
+    // The wrapper drives this from its real mapped state; the cover's QML
+    // property only controls its own visual animation.
+    void setLaunchpadMapped(SurfaceWrapper *owner, Output *output, bool mapped);
+    // Recomputes which workspace windows must be hidden while launchpad covers
+    // are active. Passing a wrapper refreshes only that surface.
+    void refreshLaunchpadVisibility(SurfaceWrapper *surface = nullptr);
     Q_INVOKABLE void showDesktop(WOutput *output);
     Q_INVOKABLE void cancelShowDesktop(SurfaceWrapper *excludeSurface = nullptr);
     Q_INVOKABLE void startLockscreen(WOutput *output, bool showAnimation);
@@ -421,6 +429,10 @@ private:
     void setWorkspaceVisible(bool visible);
     void updateSurfaceSeatInteraction(SurfaceWrapper *surface, WSeat *seat);
     void switchWorkspaceForSeat(WSeat *seat, int index);
+    QSet<WOutput *> activeLaunchpadOutputs() const;
+    bool isOutputCoveredByLaunchpad(const Output *output, const Session *session) const;
+    bool isSurfaceHiddenByLaunchpad(const SurfaceWrapper *surface) const;
+    void removeLaunchpadOutput(Output *output);
 
 private:
     friend class PointerConstraintsManager;
@@ -444,6 +456,10 @@ private:
     bool m_wallpaperInitialized = false;
 
     CurrentMode m_currentMode{ CurrentMode::Normal };
+    // Active fullscreen launchpad covers, keyed by their owning layer wrapper.
+    QHash<SurfaceWrapper *, Output *> m_launchpadCovers;
+    QSet<SurfaceWrapper *> m_launchpadWatchedOwners;
+    QSet<Output *> m_launchpadWatchedOutputs;
 
     // QtQuick scene and presentation
     WOutputRenderWindow *m_renderWindow = nullptr;

@@ -3,6 +3,7 @@ set(CMAKE_AUTOMOC ON)
 add_subdirectory(protocols)
 
 add_subdirectory(test_effect_glass)
+add_subdirectory(test_effect_blur)
 add_subdirectory(test_vulkan_modifiers)
 add_subdirectory(test_treeland_debug)
 add_subdirectory(test_frame_geometry)

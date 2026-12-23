@@ -17,6 +17,7 @@ treeland 是一个基于 wlroots 和 QtQuick 开发的 Wayland 合成器，旨�
 推荐的运行时依赖：
 
 - [ddm](https://github.com/linuxdeepin/ddm) 为多用户优化的登录管理器
+- Qt 6 Qt5Compat QML 模块（`Qt5Compat.GraphicalEffects`），DTK 的 QML 导入在运行期需要它（例如 `org.deepin.dtk` 的 `ColorOverlay`）
 
 ## 构建
 
