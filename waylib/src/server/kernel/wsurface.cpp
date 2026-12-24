@@ -129,9 +129,27 @@ void WSurfacePrivate::setBuffer(wlr_buffer *newBuffer)
 
 void WSurfacePrivate::updateBuffer()
 {
+    W_Q(WSurface);
     wlr_buffer *buffer = nullptr;
-    if (handle->buffer)
-        buffer = &handle->buffer->base;
+    if (handle->buffer) {
+        // wlroots keeps the previous surface buffer when importing a new
+        // client buffer fails, while current.width/height and buffer_width/
+        // height already describe the rejected buffer. Exposing the stale
+        // buffer as the current one would sample an old texture with the new
+        // size/source box and leave corrupted pixels on screen.
+        const bool matchesCurrentState =
+            handle->buffer->base.width == handle->current.buffer_width
+            && handle->buffer->base.height == handle->current.buffer_height;
+        if (matchesCurrentState) {
+            buffer = &handle->buffer->base;
+        } else {
+            qCWarning(lcWlSurface)
+                << "Ignoring stale surface buffer" << &handle->buffer->base
+                << "size" << handle->buffer->base.width << handle->buffer->base.height
+                << "current buffer size" << handle->current.buffer_width
+                << handle->current.buffer_height;
+        }
+    }
 
     if (buffer && handle->compositor)
         WRenderHelper::markBufferContentDirty(handle->compositor->renderer, buffer);
