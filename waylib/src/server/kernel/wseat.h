@@ -206,7 +206,7 @@ protected:
     void notifyTouchUp(WCursor *cursor, WInputDevice *device, int32_t touch_id, uint32_t time_msec);
     void notifyTouchFrame(WCursor *cursor);
 
-    void setCursorShape(wlr_seat_client *client, WGlobal::CursorShape shape);
+    void setCursorShape(wlr_seat_client *client, uint32_t serial, WGlobal::CursorShape shape);
 };
 
 WAYLIB_SERVER_END_NAMESPACE

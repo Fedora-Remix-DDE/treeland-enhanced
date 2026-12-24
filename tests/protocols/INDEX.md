@@ -75,6 +75,10 @@ Wayland 线上请求与事件；本文档规定发出请求后，测试必须观
 source 替换/销毁后的旧 offer 失效、拖动离开目标后在空白处释放及重新进入目标，
 以及 grabbed `xdg_popup` 内拖放释放后的焦点保持、指针重入、子菜单销毁后父菜单重新获得焦点与 popup grab 恢复（E）。
 
+核心 `wl_pointer` 行为另见 [pointer-injected-motion](pointer-injected-motion/README.md) 与
+[pointer-implicit-grab](pointer-implicit-grab/README.md)：前者验证光标 warp 产生真实 enter/motion/leave，
+后者验证按键按下期间 Qt hover 目标变化不会清除 wl_pointer implicit grab，物理 release 始终送达目标客户端。
+
 以下 26 个测试覆盖 Treeland 在运行时通过 wlroots 实际提供的标准 wayland-protocols（wayland-protocols 1.49.0-1）。
 xdg-shell 由共享 xdg-toplevel 夹具覆盖（多个 toplevel 测试复用）。input-method-v2 不在 wayland-protocols 包内，故排除。
 
@@ -82,7 +86,7 @@ xdg-shell 由共享 xdg-toplevel 夹具覆盖（多个 toplevel 测试复用）�
 | --- | --- | --- |
 | [wayland-alpha-modifier-v1](wayland-alpha-modifier-v1/README.md) | E | 映射 toplevel + `set_multiplier`，回读真实 `wlr_alpha_modifier_surface_v1_state::multiplier` 与 `effectWindowTransparency` 驱动的 `SurfaceContent` 透明度 |
 | [ext-background-effect-v1](ext-background-effect-v1/README.md) | E / P | bind 下发 blur 能力位；`set_blur_region` 双缓冲流转（set/保持/NULL/重启用/destroy）及 `effectBackground` 开关回读真实 `SurfaceWrapper::blur()`；回读 `WSurfaceItem` 裁剪后的逐矩形几何、多矩形、越界裁剪、全窗口覆盖；重复关联触发 `background_effect_exists` |
-| [wayland-cursor-shape-v1](wayland-cursor-shape-v1/README.md) | E | 真实 `wl_pointer` 上 `set_shape`，回读真实 `wlr_cursor_shape_manager_v1::events.request_set_shape` 捕获的 shape 值与请求一致 |
+| [wayland-cursor-shape-v1](wayland-cursor-shape-v1/README.md) | E | 真实映射 toplevel 的 `wl_pointer.enter` serial；`set_shape`/`set_cursor` 非法 serial 被忽略、合法 serial 生效，回读生产 `WSeat` 光标状态 |
 | [wayland-ext-data-control-v1](wayland-ext-data-control-v1/README.md) | E | 创建 offer 并 `set_selection` 后回读真实 `wlr_seat::selection_source` 非空 |
 | [wayland-ext-foreign-toplevel-list-v1](wayland-ext-foreign-toplevel-list-v1/README.md) | E | 映射 toplevel 后回读真实 `wlr_ext_foreign_toplevel_list_v1::toplevels` 列表非空 |
 | [wayland-ext-idle-notify-v1](wayland-ext-idle-notify-v1/README.md) | E | 跨协议验证：创建 idle inhibitor 后 `idled` 不触发，销毁 inhibitor 后 `idled` 触发，证明生产 `wlr_idle_notifier_v1` inhibited 状态被修改 |

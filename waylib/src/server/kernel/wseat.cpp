@@ -154,6 +154,10 @@ public:
             if (pointerFocusSurface()) {
                 Q_ASSERT(pointerFocusEventObject == eventObject);
                 Q_ASSERT(pointerFocusSurface() == target->handle());
+                deferredPointerFocusSurface.clear();
+                deferredPointerFocusEventObject.clear();
+                deferredPointerFocusPosition = QPointF();
+                pointerFocusLeftWhilePressed = false;
             } else {
                 // Maybe this seat is grabbed by a xdg popup surface, so the surface of under mouse
                 // can't take pointer focus, but maybe the popup is closed now, so we should try again
@@ -165,8 +169,52 @@ public:
         wlr_seat_pointer_notify_motion(q_func()->handle(), timestamp, localPos.x(), localPos.y());
         return true;
     }
+    inline bool pointerImplicitGrabActive() const {
+        auto *seat = q_func()->handle();
+        if (!seat)
+            return false;
+        const auto &pointer = seat->pointer_state;
+        return pointer.button_count > 0 && pointer.focused_surface
+            && pointer.grab == pointer.default_grab;
+    }
+    inline void finishImplicitGrab() {
+        if (pointerImplicitGrabActive())
+            return;
+        auto *seat = q_func()->handle();
+        if (!seat || seat->pointer_state.grab != seat->pointer_state.default_grab) {
+            // A compositor grab (popup, DnD, move/resize) owns focus now.
+            deferredPointerFocusSurface.clear();
+            deferredPointerFocusEventObject.clear();
+            deferredPointerFocusPosition = QPointF();
+            pointerFocusLeftWhilePressed = false;
+            return;
+        }
+        auto surface = deferredPointerFocusSurface;
+        auto eventObject = deferredPointerFocusEventObject;
+        const QPointF position = deferredPointerFocusPosition;
+        const bool left = pointerFocusLeftWhilePressed;
+        deferredPointerFocusSurface.clear();
+        deferredPointerFocusEventObject.clear();
+        deferredPointerFocusPosition = QPointF();
+        pointerFocusLeftWhilePressed = false;
+        if (surface && eventObject) {
+            if (pointerFocusSurface() != surface->handle()
+                || pointerFocusEventObject != eventObject) {
+                doEnter(surface, eventObject, position);
+            }
+            return;
+        }
+        if (left && pointerFocusEventObject)
+            doClearPointerFocus();
+    }
     inline bool doNotifyButton(uint32_t button, wl_pointer_button_state state, uint32_t timestamp) {
-        wlr_seat_pointer_notify_button(q_func()->handle(), timestamp, button, state);
+        auto *seat = q_func()->handle();
+        const bool wasPressed = seat && seat->pointer_state.button_count > 0;
+        wlr_seat_pointer_notify_button(seat, timestamp, button, state);
+        if (state == WL_POINTER_BUTTON_STATE_RELEASED && wasPressed
+            && seat && seat->pointer_state.button_count == 0) {
+            finishImplicitGrab();
+        }
         return true;
     }
     static inline wl_pointer_axis fromQtHorizontal(Qt::Orientation o) {
@@ -191,6 +239,29 @@ public:
         // but doNotifyMotion will call doEnter too,
         // so should compare pointerFocusEventObject and eventObject early
         if (pointerFocusEventObject == eventObject) {
+            if (pointerFocusSurface() == surface->handle()) {
+                deferredPointerFocusSurface.clear();
+                deferredPointerFocusEventObject.clear();
+                deferredPointerFocusPosition = QPointF();
+                pointerFocusLeftWhilePressed = false;
+            }
+            return true;
+        }
+        if (pointerImplicitGrabActive()) {
+            if (pointerFocusSurface() == surface->handle()) {
+                deferredPointerFocusSurface.clear();
+                deferredPointerFocusEventObject.clear();
+                deferredPointerFocusPosition = QPointF();
+                pointerFocusLeftWhilePressed = false;
+            } else {
+                // Keep the pressed surface focused until every button is
+                // released (Wayland implicit grab). Remember the Qt hover
+                // target so focus can move right after the release.
+                deferredPointerFocusSurface = surface;
+                deferredPointerFocusEventObject = eventObject;
+                deferredPointerFocusPosition = position;
+                pointerFocusLeftWhilePressed = false;
+            }
             return true;
         }
         auto tmp = oldPointerFocusSurface;
@@ -224,6 +295,11 @@ public:
     inline void doClearPointerFocus() {
         QObject::disconnect(onEventObjectDestroy);
         pointerFocusEventObject.clear();
+        deferredPointerFocusSurface.clear();
+        deferredPointerFocusEventObject.clear();
+        deferredPointerFocusPosition = QPointF();
+        pointerFocusLeftWhilePressed = false;
+        pointerEnterSerial = 0;
         // Grab-aware: with an active drag/popup grab the raw
         // wlr_seat_pointer_clear_focus() would bypass the grab and break it.
         wlr_seat_pointer_notify_clear_focus(q_func()->handle());
@@ -427,6 +503,7 @@ public:
     }
 
     // begin slot function
+    void on_pointer_focus_change(wlr_seat_pointer_focus_change_event *event);
     void on_request_set_cursor(wlr_seat_pointer_request_set_cursor_event *event);
     void on_request_set_selection(wlr_seat_request_set_selection_event *event);
     void on_request_set_primary_selection(wlr_seat_request_set_primary_selection_event *event);
@@ -458,6 +535,11 @@ public:
     WSeatKeyboardFilter *keyboardFilter = nullptr;
     QPointer<QWindow> focusWindow;
     QPointer<QObject> pointerFocusEventObject;
+    QPointer<WSurface> deferredPointerFocusSurface;
+    QPointer<QObject> deferredPointerFocusEventObject;
+    QPointF deferredPointerFocusPosition;
+    bool pointerFocusLeftWhilePressed = false;
+    uint32_t pointerEnterSerial = 0;
     QPointer<WSurface> m_keyboardFocusSurface;
     // Evdev keycodes whose press was consumed by shortcut handling;
     // see WSeat::addFilteredKey().
@@ -544,12 +626,31 @@ public:
     bool alwaysUpdateHoverTarget = false;
 };
 
+void WSeatPrivate::on_pointer_focus_change(wlr_seat_pointer_focus_change_event *event)
+{
+    // wlr_seat_pointer_enter() sends wl_pointer.enter with a fresh serial and
+    // then emits focus_change. The display's current serial is that enter
+    // serial; keep it so cursor-shape and set_cursor requests can be validated
+    // against the latest enter rather than any recent event serial.
+    pointerEnterSerial = 0;
+    if (!event->new_surface || !event->new_surface->resource)
+        return;
+
+    auto *client = wl_resource_get_client(event->new_surface->resource);
+    if (!client)
+        return;
+    if (auto *display = wl_client_get_display(client))
+        pointerEnterSerial = wl_display_get_serial(display);
+}
+
 void WSeatPrivate::on_request_set_cursor(wlr_seat_pointer_request_set_cursor_event *event)
 {
     auto focused_client = q_func()->handle()->pointer_state.focused_client;
     /* This can be sent by any client, so we check to make sure this one is
-     * actually has pointer focus first. */
-    if (focused_client == event->seat_client) {
+     * actually has pointer focus first, and that the request serial matches
+     * the latest wl_pointer.enter serial sent to that client. */
+    if (focused_client == event->seat_client && pointerEnterSerial != 0
+        && event->serial == pointerEnterSerial) {
         /* Once we've vetted the client, we can tell the cursor to use the
          * provided surface as the cursor image. It will set the hardware cursor
          * on the output that it's currently on and continue to do so as the
@@ -785,6 +886,8 @@ void WSeatPrivate::on_keyboard_modifiers(WInputDevice *device)
 void WSeatPrivate::connect()
 {
     W_Q(WSeat);
+    q->listeners()->add(&q_func()->handle()->pointer_state.events.focus_change, this,
+                        &WSeatPrivate::on_pointer_focus_change);
     q->listeners()->add(&q_func()->handle()->events.request_set_cursor, this,
                         &WSeatPrivate::on_request_set_cursor);
     q->listeners()->add(&q_func()->handle()->events.request_set_selection, this,
@@ -1165,6 +1268,14 @@ bool WSeat::sendEvent(WSurface *target, QObject *shellObject, QObject *eventObje
         if (auto *drag = handle->drag; drag && handle->pointer_state.grab == &drag->pointer_grab) {
             if (drag->focus == target->handle())
                 wlr_seat_pointer_notify_clear_focus(handle);
+            break;
+        }
+        if (d->pointerImplicitGrabActive()) {
+            // Keep the implicit-grab surface focused until all buttons are
+            // released. Qt hover can leave the surface (CSD resize band, QML
+            // overlay, another window) while the physical button is still held.
+            if (d->pointerFocusEventObject == eventObject)
+                d->pointerFocusLeftWhilePressed = true;
             break;
         }
         auto currentFocus = d->pointerFocusSurface();
@@ -1576,37 +1687,37 @@ void WSeat::notifyButton(WCursor *cursor, WInputDevice *device, Qt::MouseButton 
     if (!seat)
         return;
 
-    // A pointer release during a pointer drag must always end the drag,
-    // even when Qt delivers the event to an item which does not forward it to
-    // WSeat (a panel/dock QML item, a window decoration, or a QML overlay).
-    // In that case the drag grab never sees the release and the drag icon
-    // stays grabbed forever. If the drag is still alive after the Qt
-    // dispatch, feed the release to the drag grab directly.
-    if (state != WL_POINTER_BUTTON_STATE_RELEASED || !seat || !seat->drag
-        || seat->drag->grab_type != WLR_DRAG_GRAB_KEYBOARD_POINTER
-        || seat->drag->cancelling) {
+    if (state != WL_POINTER_BUTTON_STATE_RELEASED || !seat)
         return;
-    }
 
     const uint32_t nativeButton = WCursor::toNativeButton(button);
     if (seat->pointer_state.button_count == buttonsBefore
         && buttonsBefore > 0) {
         // The button state did not change, so the Qt dispatch swallowed the
-        // release before it reached WSeat. Deliver it once through the seat
-        // so the grab sees the normal press/release sequence.
+        // release before it reached WSeat. Deliver it once through the seat so
+        // clients and grabs see the normal press/release sequence.
         wlr_seat_pointer_notify_button(seat, timestamp, nativeButton,
                                        WL_POINTER_BUTTON_STATE_RELEASED);
         qCDebug(lcWlSeat) << "Fallback release delivered through the seat"
                           << "button" << nativeButton
                           << "remaining buttons" << seat->pointer_state.button_count;
+        if (seat->pointer_state.button_count == 0)
+            d->finishImplicitGrab();
     }
 
+    // A pointer release during a pointer drag must always end the drag, even
+    // when Qt delivers the event to an item which does not forward it to WSeat
+    // (a panel/dock QML item, a window decoration, or a QML overlay).
+    auto *drag = seat->drag;
+    if (!drag || drag->grab_type != WLR_DRAG_GRAB_KEYBOARD_POINTER
+        || drag->cancelling) {
+        return;
+    }
     // notifyButton() may have freed the drag, or the release may have gone to
     // another grab while the drag stayed alive. In the latter case the button
     // state is now empty and the normal notify path would drop the release
     // before reaching the drag grab, so invoke the grab directly.
-    auto *drag = seat->drag;
-    if (drag && !drag->cancelling && seat->pointer_state.button_count == 0
+    if (seat->pointer_state.button_count == 0
         && drag->pointer_grab.interface && drag->pointer_grab.interface->button) {
         drag->pointer_grab.interface->button(&drag->pointer_grab, timestamp,
                                              nativeButton,
@@ -1918,11 +2029,13 @@ void WSeat::notifyTouchFrame([[maybe_unused]] WCursor *cursor)
     }
 }
 
-void WSeat::setCursorShape(wlr_seat_client *client, WGlobal::CursorShape shape)
+void WSeat::setCursorShape(wlr_seat_client *client, uint32_t serial, WGlobal::CursorShape shape)
 {
     W_D(WSeat);
-    if (client != handle()->pointer_state.focused_client)
+    if (client != handle()->pointer_state.focused_client
+        || d->pointerEnterSerial == 0 || serial != d->pointerEnterSerial) {
         return;
+    }
     d->cursorShape = shape;
     d->cursorClient = client;
 
