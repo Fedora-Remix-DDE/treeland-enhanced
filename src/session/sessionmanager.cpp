@@ -591,7 +591,9 @@ void SessionManager::syncSessionScaleSettings()
 {
 #ifndef DISABLE_XWAYLAND
     for (const auto &session : std::as_const(m_sessions)) {
-        if (!session || !session->m_settingManager)
+        // Session::shutdown() quits the XSettings thread before removing
+        // XWayland; a queued apply() must not race the closing connection.
+        if (!session || session->isShuttingDown() || !session->m_settingManager)
             continue;
 
         if (!session->outputManager()->hasOutputs())
