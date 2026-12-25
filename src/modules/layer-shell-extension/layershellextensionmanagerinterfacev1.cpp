@@ -170,6 +170,13 @@ void LayerShellExtensionObjectV1Private::onSurfaceDestroyed(struct wlr_surface *
     m_surfaceDestroy.disconnect();
     q->endResize();
     nativeSurface = nullptr;
+    // The protocol requires the extension object to be destroyed together
+    // with its wl_surface. Defer the resource destruction out of the native
+    // destroy signal so wlroots and Waylib finish detaching listeners first.
+    QMetaObject::invokeMethod(q, [this]() {
+        if (Resource *res = resource())
+            wl_resource_destroy(res->handle);
+    }, Qt::QueuedConnection);
 }
 
 LayerShellExtensionObjectV1Private::LayerShellExtensionObjectV1Private(
@@ -285,7 +292,7 @@ void LayerShellExtensionObjectV1Private::begin_resize(Resource *resource,
     const qreal effectiveMaxH = validH ? maxH : 0;
 
     auto *seatClient = wlr_seat_client_from_resource(seatResource);
-    if (!seatClient || !seatClient->seat) {
+    if (!seatClient) {
         qCWarning(lcTlLayerShell) << "begin_resize REJECTED: invalid seat client/resource";
         send_resize_rejected(resource->handle, resize_error_bad_seat);
         return;

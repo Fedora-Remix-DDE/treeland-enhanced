@@ -14,6 +14,7 @@
 | Null seat watcher | `get_keyboard_state_watcher(null)` | watcher 创建成功，无 crash |
 | Apply with modifiers | `set_modifiers(CAPS_LOCK)` + `set_flags(LOCKED\|UNLOCKED)` + `apply` | 无物理键盘时安全完成；不发送伪造的状态事件 |
 | Real seat watcher, no modifiers | 绑定真实 seat 的 watcher 后 `apply` 无 modifiers | 不发送任何事件，不崩溃 |
+| Seat release 后 watcher | 真实 `wl_seat` v5 watcher 配置并 `apply` 后调用 `wl_seat.release()`，再次配置并 `apply` | `seat()`/`wSeat()` 清空，watcher 保持 inert；不发送 `current_state`/`state_changed`，不触碰已释放 seat 资源 |
 
 ## 已证明的生产链路
 
@@ -25,6 +26,11 @@
 `current_state`。headless 环境中 `getSeatKeyboard()` 返回 `nullopt`（无物理键盘设备），
 因此不会发送 `current_state` 事件。测试断言 watcher 创建成功且 `apply` 不崩溃，证明
 空 modifier 和空键盘路径不会触发空遍历。
+
+Seat release 用例通过生产 `keyboardStateWatcherCreated` 信号读取 watcher 状态：释放前
+`seat()` 与 `wSeat()` 有效，`wl_seat.release()` 服务端处理后两者均为空；随后对 watcher
+重新设置配置并 `apply`，客户端事件计数不变。这证明了资源销毁监听器在 `wl_resource`
+释放时清除裸引用，也证明已释放 seat 的 watcher 不会退化为全局 watcher 误发事件。
 
 服务端实现位于
 `src/modules/keyboard-state-notify/keyboardstatenotifymanagerinterfacev1.h`、
@@ -39,5 +45,5 @@
 - `current_state` 的初始值：未单独覆盖 watcher 在创建时已处于 Caps Lock locked 状态的
   初始同步。
 - 多 watcher：多个 watcher 同时监听同一或不同 seat 的行为未验证。
-- seat 销毁后 watcher 行为：seat 销毁时 watcher 是否正确清理或变为 inert 未验证。
+- 服务端动态移除 `WSeat`（非客户端 `wl_seat.release()`）时 watcher 的清理未单独验证。
 - re-apply 语义：重复 `apply` 相同 modifier 集合是否去重或重发事件未验证。

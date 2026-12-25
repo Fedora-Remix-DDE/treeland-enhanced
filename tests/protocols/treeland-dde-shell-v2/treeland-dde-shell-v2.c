@@ -219,6 +219,71 @@ static int recreate_after_destroy(struct test_ctx *ctx)
     return ctx->shell_surface != NULL && wl_display_roundtrip(ctx->display) >= 0;
 }
 
+static int destroy_surface_detaches_shell_surface(struct test_ctx *ctx)
+{
+    struct dde_shell_surface_v2_state before;
+    if (!read_shell_surface_state(ctx, &before))
+        return 0;
+    const int baseline = before.created_count;
+
+    struct wl_surface *surface = wl_compositor_create_surface(ctx->compositor);
+    if (!surface)
+        return 0;
+    struct treeland_dde_shell_surface_v2 *shell =
+        treeland_dde_shell_manager_v2_get_shell_surface(ctx->manager, surface);
+    if (!shell) {
+        wl_surface_destroy(surface);
+        return 0;
+    }
+
+    struct dde_shell_surface_v2_state state;
+    if (!read_shell_surface_state(ctx, &state)
+        || state.created_count != baseline + 1 || !state.role_overlay) {
+        treeland_dde_shell_surface_v2_destroy(shell);
+        wl_surface_destroy(surface);
+        return 0;
+    }
+
+    /* The surface may be destroyed without a rendering role; the shell
+     * surface object must become detached instead of keeping a dangling
+     * wl_resource pointer. */
+    wl_surface_destroy(surface);
+    if (wl_display_roundtrip(ctx->display) < 0)
+        return 0;
+
+    if (!read_shell_surface_state(ctx, &state)
+        || state.created_count != baseline + 1 || !state.role_overlay)
+        return 0;
+
+    /* Requests on the detached object are ignored; they must not touch the
+     * freed wl_surface. */
+    treeland_dde_shell_surface_v2_set_role(shell, TREELAND_DDE_SHELL_SURFACE_V2_ROLE_NORMAL);
+    if (!read_shell_surface_state(ctx, &state) || state.role_normal)
+        return 0;
+
+    /* Lookup for a new shell surface must skip the detached object. */
+    struct wl_surface *next_surface = wl_compositor_create_surface(ctx->compositor);
+    if (!next_surface)
+        return 0;
+    struct treeland_dde_shell_surface_v2 *next_shell =
+        treeland_dde_shell_manager_v2_get_shell_surface(ctx->manager, next_surface);
+    if (!next_shell) {
+        wl_surface_destroy(next_surface);
+        return 0;
+    }
+    if (!read_shell_surface_state(ctx, &state)
+        || state.created_count != baseline + 2 || !state.role_overlay) {
+        treeland_dde_shell_surface_v2_destroy(next_shell);
+        wl_surface_destroy(next_surface);
+        return 0;
+    }
+
+    treeland_dde_shell_surface_v2_destroy(next_shell);
+    wl_surface_destroy(next_surface);
+    treeland_dde_shell_surface_v2_destroy(shell);
+    return wl_display_roundtrip(ctx->display) >= 0;
+}
+
 static int duplicate_shell_surface_error(struct test_ctx *ctx)
 {
     treeland_dde_shell_manager_v2_get_shell_surface(ctx->manager, ctx->test_surface);
@@ -250,6 +315,7 @@ static const struct test_case cases[] = {
     { "server.shell_surface_state", shell_surface_state },
     { "shell_surface.destroy", destroy_shell_surface },
     { "manager.recreate_after_destroy", recreate_after_destroy },
+    { "shell_surface.wl_surface_destroy_detaches", destroy_surface_detaches_shell_surface },
     // Must stay last: the expected protocol error tears the connection down.
     { "manager.get_shell_surface.duplicate_error", duplicate_shell_surface_error },
 };

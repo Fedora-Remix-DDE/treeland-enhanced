@@ -243,6 +243,66 @@ static int produced_count_is_zero(struct test_ctx *ctx)
     return invoke_on_server_thread(wallpaper_query_produced, &count) && count == 0;
 }
 
+static int destroy_client_surface(struct test_ctx *ctx)
+{
+    if (!ctx->test_surface)
+        return 0;
+    wl_surface_destroy(ctx->test_surface);
+    ctx->test_surface = NULL;
+    return 1;
+}
+
+static int surface_destroy_with_live_role_rejected(const char *socket_name)
+{
+    struct client_connection connection = {0};
+    if (!client_connect(&connection, socket_name))
+        return 0;
+
+    struct wl_compositor *compositor =
+        client_bind(&connection, "wl_compositor", &wl_compositor_interface, 1);
+    struct treeland_wallpaper_shell_v1 *shell =
+        client_bind(&connection, "treeland_wallpaper_shell_v1",
+                    &treeland_wallpaper_shell_v1_interface, 1);
+    if (!compositor || !shell) {
+        client_disconnect(&connection);
+        return 0;
+    }
+
+    struct wl_surface *surface = wl_compositor_create_surface(compositor);
+    struct treeland_wallpaper_surface_v1 *wallpaper =
+        treeland_wallpaper_shell_v1_get_treeland_wallpaper_surface(
+            shell, surface, "/tmp/treeland-test-bad-order.jpg");
+    if (!surface || !wallpaper) {
+        client_disconnect(&connection);
+        return 0;
+    }
+
+    /* Destroying the wl_surface while treeland_wallpaper_surface_v1 is alive
+     * must be rejected as a defunct role object, not accepted by wlroots. */
+    wl_surface_destroy(surface);
+    const struct wl_interface *interface = NULL;
+    uint32_t error_id = 0;
+    const int failed = wl_display_roundtrip(connection.display) < 0;
+    const uint32_t code = failed
+        ? wl_display_get_protocol_error(connection.display, &interface, &error_id)
+        : 0;
+    client_disconnect(&connection);
+    /* The client-side wl_surface proxy is already destroyed when the server
+     * error arrives, so libwayland cannot resolve its interface; the error code
+     * still identifies WL_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT (4). */
+    if (!failed || code != WL_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT) {
+        TEST_ERROR("wallpaper-shell: bad-order destroy result failed=%d code=%u\n",
+                   failed, code);
+        return 0;
+    }
+    return 1;
+}
+
+static int bad_order_case(struct test_ctx *ctx)
+{
+    return surface_destroy_with_live_role_rejected(ctx->socket_name);
+}
+
 static const struct test_case cases[] = {
     { "bind.version", shell_bound_version },
     { "shell.get_treeland_wallpaper_surface", create_wallpaper_surface },
@@ -263,6 +323,12 @@ static const struct test_case cases[] = {
     { "notifier.event.remove", notifier_remove_received },
     { "surface.destroy", destroy_wallpaper_surface },
     { "shell.produced_after_destroy", produced_count_is_zero },
+    { "surface.client_destroy_after_role_release", destroy_client_surface },
+    { "shell.recreate_after_surface_destroy", create_wallpaper_surface },
+    { "shell.produced_after_recreate", produced_count_is_one },
+    { "surface.destroy_recreated", destroy_wallpaper_surface },
+    { "shell.produced_after_recreated_destroy", produced_count_is_zero },
+    { "surface.destroy_before_role_rejected", bad_order_case },
 };
 
 void test_cleanup(struct test_ctx *ctx)
@@ -277,6 +343,7 @@ int protocol_test_run(const char *socket_name)
 {
     struct test_ctx ctx;
     test_init(&ctx);
+    ctx.socket_name = socket_name;
     if (!connect_client(&ctx, socket_name)) {
         TEST_ERROR("failed to connect to or bind treeland_wallpaper_shell_v1\n");
         test_cleanup(&ctx);

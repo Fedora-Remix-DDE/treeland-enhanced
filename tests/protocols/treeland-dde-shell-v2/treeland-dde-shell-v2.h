@@ -28,6 +28,7 @@ struct dde_shell_surface_v2_state {
     int skip_flags;
     int accept_keyboard_focus;
     int duplicate_errors;
+    int created_count;
 };
 
 struct test_result {

@@ -1,6 +1,8 @@
 // Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 #include "client-connection.h"
+#include "server-bridge-api.h"
+#include "treeland-keyboard-state-notify-unstable-v1.h"
 #include "treeland-keyboard-state-notify-unstable-v1-client-protocol.h"
 
 #include <stdio.h>
@@ -135,6 +137,100 @@ int protocol_test_run(const char *socket_name)
                     "keyboard-state-notify: unexpected events with no modifiers set "
                     "(current_state=%d, state_changed=%d)\n",
                     ws.current_state_count, ws.state_changed_count);
+            treeland_keyboard_state_watcher_v1_destroy(watcher);
+            goto failed;
+        }
+
+        treeland_keyboard_state_watcher_v1_destroy(watcher);
+    }
+
+    {
+        struct watcher_state ws = {0};
+        struct wl_seat *releasable_seat = client_bind(&connection, "wl_seat",
+                                                       &wl_seat_interface, 5);
+        if (!releasable_seat) {
+            TEST_ERROR("keyboard-state-notify: failed to bind releasable wl_seat v5\n");
+            goto failed;
+        }
+
+        struct treeland_keyboard_state_watcher_v1 *watcher =
+            treeland_keyboard_state_notify_manager_v1_get_keyboard_state_watcher(
+                manager, releasable_seat);
+        if (!watcher) {
+            TEST_ERROR("keyboard-state-notify: get_keyboard_state_watcher(seat v5) failed\n");
+            wl_seat_release(releasable_seat);
+            goto failed;
+        }
+
+        treeland_keyboard_state_watcher_v1_add_listener(watcher, &watcher_listener, &ws);
+        treeland_keyboard_state_watcher_v1_set_modifiers(watcher,
+            TREELAND_KEYBOARD_STATE_WATCHER_V1_MODIFIER_CAPS_LOCK);
+        treeland_keyboard_state_watcher_v1_set_flags(watcher,
+            TREELAND_KEYBOARD_STATE_WATCHER_V1_WATCH_FLAG_LOCKED |
+            TREELAND_KEYBOARD_STATE_WATCHER_V1_WATCH_FLAG_UNLOCKED);
+        treeland_keyboard_state_watcher_v1_apply(watcher);
+        if (wl_display_roundtrip(connection.display) < 0) {
+            TEST_ERROR("keyboard-state-notify: roundtrip after seat watcher apply failed\n");
+            treeland_keyboard_state_watcher_v1_destroy(watcher);
+            wl_seat_release(releasable_seat);
+            goto failed;
+        }
+
+        struct keyboard_state_notify_test_state srv;
+        if (TEST_READ_SERVER(keyboard_state_notify_query_latest, &srv,
+                             "keyboard-state-notify: failed to read watcher state")) {
+            treeland_keyboard_state_watcher_v1_destroy(watcher);
+            wl_seat_release(releasable_seat);
+            goto failed;
+        }
+        if (!srv.watcher_valid || !srv.seat_valid || !srv.wseat_valid) {
+            TEST_ERROR("keyboard-state-notify: watcher not bound to live seat\n");
+            treeland_keyboard_state_watcher_v1_destroy(watcher);
+            wl_seat_release(releasable_seat);
+            goto failed;
+        }
+
+        wl_seat_release(releasable_seat);
+        if (wl_display_roundtrip(connection.display) < 0) {
+            TEST_ERROR("keyboard-state-notify: roundtrip after wl_seat.release failed\n");
+            treeland_keyboard_state_watcher_v1_destroy(watcher);
+            goto failed;
+        }
+
+        if (TEST_READ_SERVER(keyboard_state_notify_query_latest, &srv,
+                             "keyboard-state-notify: failed to read released-seat state")) {
+            treeland_keyboard_state_watcher_v1_destroy(watcher);
+            goto failed;
+        }
+        if (!srv.watcher_valid || srv.seat_valid || srv.wseat_valid) {
+            TEST_ERROR("keyboard-state-notify: watcher kept dangling seat after release "
+                       "(valid=%d seat=%d wseat=%d)\n",
+                       srv.watcher_valid, srv.seat_valid, srv.wseat_valid);
+            treeland_keyboard_state_watcher_v1_destroy(watcher);
+            goto failed;
+        }
+
+        /* A buggy client may keep using the watcher after wl_seat.release();
+         * the compositor must ignore it without dereferencing the freed resource. */
+        const int current_before_inert_apply = ws.current_state_count;
+        const int changed_before_inert_apply = ws.state_changed_count;
+        treeland_keyboard_state_watcher_v1_set_modifiers(watcher,
+            TREELAND_KEYBOARD_STATE_WATCHER_V1_MODIFIER_CAPS_LOCK);
+        treeland_keyboard_state_watcher_v1_set_flags(watcher,
+            TREELAND_KEYBOARD_STATE_WATCHER_V1_WATCH_FLAG_LOCKED |
+            TREELAND_KEYBOARD_STATE_WATCHER_V1_WATCH_FLAG_UNLOCKED);
+        treeland_keyboard_state_watcher_v1_apply(watcher);
+        if (wl_display_roundtrip(connection.display) < 0) {
+            TEST_ERROR("keyboard-state-notify: roundtrip after inert watcher apply failed\n");
+            treeland_keyboard_state_watcher_v1_destroy(watcher);
+            goto failed;
+        }
+        if (ws.current_state_count != current_before_inert_apply
+            || ws.state_changed_count != changed_before_inert_apply) {
+            TEST_ERROR("keyboard-state-notify: inert watcher emitted events "
+                       "(current_state=%d->%d state_changed=%d->%d)\n",
+                       current_before_inert_apply, ws.current_state_count,
+                       changed_before_inert_apply, ws.state_changed_count);
             treeland_keyboard_state_watcher_v1_destroy(watcher);
             goto failed;
         }

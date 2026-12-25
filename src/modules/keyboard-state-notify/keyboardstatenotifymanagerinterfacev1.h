@@ -70,6 +70,7 @@ public:
 
     wl_resource *seat() const;
     WSeat *wSeat() const;
+    bool seatSpecified() const;
 
     void sendStateChanged(uint32_t modifier, ModifierState state);
     void sendCurrentState(uint32_t modifier, ModifierState state);

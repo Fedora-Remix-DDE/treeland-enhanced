@@ -15,6 +15,7 @@
 | --- | --- | --- |
 | context 所有权 | 两个客户端创建 context | selector 的 busy/所有权规则生效 |
 | 无 source | source ready 前调用 `capture` 或 `create_session` | 连接收到 XML 规定的协议错误 |
+| 无效 mask | 新连接用裸 `wl_surface`（无 `WSurface` 包装）作为 mask 调用 `select_source` | 收到 `source_failed(OTHER)`，不触发断言或崩溃；不进入 selector |
 
 ## 基础协议路径（P）
 
@@ -29,6 +30,11 @@ selector 的选择状态。
 `create_session()`。由于没有 ready source，生产 `CaptureContextV1` 必须在 display
 上 post `WL_DISPLAY_ERROR_IMPLEMENTATION`；测试用
 `wl_display_get_protocol_error()` 读取该真实协议错误。
+
+另一个全新连接创建没有 compositor 侧 `WSurface` 包装的裸 `wl_surface`，并把它作为
+`select_source` 的 mask。生产实现必须发送 `source_failed(SOURCE_FAILURE_OTHER)`，
+而不是在 `WSurface::fromHandle()` 返回空后触发断言；同时清除 context 上保存的旧 mask
+引用。测试断言客户端收到该错误事件且连接保持可用。
 
 ## 实际捕获路径（E / V）
 

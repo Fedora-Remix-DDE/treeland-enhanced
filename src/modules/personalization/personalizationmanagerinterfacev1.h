@@ -58,7 +58,7 @@ Q_SIGNALS:
 
 private:
     explicit PersonalizationWindowContextV1(wl_resource *resource,
-                                            wlr_surface *surface);
+                                            wl_resource *surfaceResource);
 
 private:
     std::unique_ptr<PersonalizationWindowContextV1Private> d;

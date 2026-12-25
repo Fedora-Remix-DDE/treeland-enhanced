@@ -392,11 +392,7 @@ public:
     ItemSelector::ItemTypes selectionModeToItemTypes(const SelectionMode &selectionMode) const;
     QQmlListProperty<QObject> contents() const;
 
-    inline CaptureSource::CaptureSourceHint captureSourceHint() const
-    {
-        return captureManager() ? captureManager()->contextInSelection()->sourceHint()
-                                : CaptureSource::CaptureSourceHint();
-    }
+    CaptureSource::CaptureSourceHint captureSourceHint() const;
 
     ToolBarModel *toolBarModel() const;
     void doneSelection();
@@ -426,6 +422,7 @@ private:
     void setItemSelectionMode(bool itemSelection);
     CaptureSource *selectedSource() const;
     void setSelectedSource(CaptureSource *newSelectedSource, const QRect &region);
+    CaptureContextV1 *activeSelection() const;
     void handleItemSelectorSelectionRegionChanged();
     WOutputRenderWindow *renderWindow() const;
     void createImage();
@@ -439,6 +436,7 @@ private:
     QPointer<SurfaceContainer> m_canvasContainer{};
     CaptureSource *m_selectedSource{ nullptr };
     QPointer<CaptureManagerV1> m_captureManager{ nullptr };
+    QPointer<CaptureContextV1> m_selectionContext;
     QRectF m_selectionRegion{};
     QPointF m_selectionAnchor{};
     bool m_itemSelectionMode{ true };

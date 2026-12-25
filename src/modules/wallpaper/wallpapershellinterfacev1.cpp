@@ -2,8 +2,28 @@
 // SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 
 #include "wallpapersurface.h"
+#include "common/wlresourcedestroywatcher.h"
 #include "wallpapershellinterfacev1.h"
 #include "qwayland-server-treeland-wallpaper-shell-unstable-v1.h"
+
+#include <wlr_all.h>
+
+namespace {
+
+// The wallpaper surface protocol object owns the wallpaper role. Clients must
+// destroy the role object before the wl_surface; wlroots rejects destroying a
+// surfaced role object first with WL_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT.
+const wlr_surface_role wallpaperSurfaceRole = {
+    .name = "treeland_wallpaper_surface_v1",
+    .no_object = false,
+    .client_commit = nullptr,
+    .commit = nullptr,
+    .map = nullptr,
+    .unmap = nullptr,
+    .destroy = nullptr,
+};
+
+} // namespace
 
 static QList<TreelandWallpaperSurfaceInterfaceV1 *> s_wallpaperSurfaces;
 
@@ -50,7 +70,6 @@ void TreelandWallpaperShellInterfaceV1Private::get_treeland_wallpaper_surface(Re
         return;
     }
 
-    producedWallpapers.append(file_source);
     wl_resource *surfaceResource = wl_resource_create(resource->client(),
                                                       &treeland_wallpaper_surface_v1_interface,
                                                       resource->version(),
@@ -60,7 +79,15 @@ void TreelandWallpaperShellInterfaceV1Private::get_treeland_wallpaper_surface(Re
         return;
     }
 
+    wlr_surface *wlrSurface = wlr_surface_from_resource(surface);
+    if (!wlr_surface_set_role(wlrSurface, &wallpaperSurfaceRole, resource->handle, 0)) {
+        wl_resource_destroy(surfaceResource);
+        return;
+    }
+    wlr_surface_set_role_object(wlrSurface, surfaceResource);
+
     auto wallpaperSurface = new TreelandWallpaperSurfaceInterfaceV1(surface, file_source, surfaceResource);
+    producedWallpapers.append(file_source);
     s_wallpaperSurfaces.append(wallpaperSurface);
 
     QObject::connect(wallpaperSurface, &TreelandWallpaperSurfaceInterfaceV1::beforeDestroy, [wallpaperSurface, this]() {
@@ -113,7 +140,7 @@ public:
                                                wl_resource *_resource);
 
     TreelandWallpaperSurfaceInterfaceV1 *q;
-    wl_resource *surfaceResource = nullptr;
+    WlResourceDestroyWatcher surfaceWatcher;
     wl_resource *resource = nullptr;
     WallpaperSurface *surface = nullptr;
     QString wallpaperSource;
@@ -133,7 +160,7 @@ TreelandWallpaperSurfaceInterfaceV1Private::TreelandWallpaperSurfaceInterfaceV1P
                                                                                        wl_resource *_resource)
     : QtWaylandServer::treeland_wallpaper_surface_v1(_resource)
     , q(_q)
-    , surfaceResource(surface)
+    , surfaceWatcher(surface)
     , resource(_resource)
     , wallpaperSource(source)
 {
@@ -162,15 +189,19 @@ void TreelandWallpaperSurfaceInterfaceV1Private::ready([[maybe_unused]] Resource
         return;
     }
 
+    WSurface *surface = q->wSurface();
+    if (!surface)
+        return;
+
     const auto markReady = [this] {
         wallpaperReady = true;
         Q_EMIT q->ready();
     };
 
-    if (q->wSurface()->mapped() || !q->wSurface()->bufferSize().isEmpty()) {
+    if (surface->mapped() || !surface->bufferSize().isEmpty()) {
         markReady();
     } else {
-        QObject::connect(q->wSurface(), &WSurface::commit, q, [markReady](quint32) {
+        QObject::connect(surface, &WSurface::commit, q, [markReady](quint32) {
             markReady();
         }, Qt::SingleShotConnection);
     }
@@ -185,7 +216,10 @@ TreelandWallpaperSurfaceInterfaceV1::~TreelandWallpaperSurfaceInterfaceV1()
 
 WSurface *TreelandWallpaperSurfaceInterfaceV1::wSurface() const
 {
-    return WSurface::fromHandle(wlr_surface_from_resource(d->surfaceResource));
+    wl_resource *surfaceResource = d->surfaceWatcher.resource();
+    if (!surfaceResource)
+        return nullptr;
+    return WSurface::fromHandle(wlr_surface_from_resource(surfaceResource));
 }
 
 QString TreelandWallpaperSurfaceInterfaceV1::source() const
@@ -200,7 +234,7 @@ wl_client *TreelandWallpaperSurfaceInterfaceV1::client()
 
 wl_resource *TreelandWallpaperSurfaceInterfaceV1::surfaceResource()
 {
-    return d->surfaceResource;
+    return d->surfaceWatcher.resource();
 }
 
 TreelandWallpaperSurfaceInterfaceV1 *TreelandWallpaperSurfaceInterfaceV1::get(WSurface *surface)

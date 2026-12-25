@@ -22,6 +22,7 @@ struct test_result {
 struct test_ctx {
     struct client_connection connection;
     struct wl_display    *display;
+    const char           *socket_name;
 
     struct wl_compositor *compositor;
     struct treeland_wallpaper_notifier_v1 *notifier;
