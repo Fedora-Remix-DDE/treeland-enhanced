@@ -3,6 +3,8 @@
 
 #include "capturev1impl.h"
 
+#include "common/treelandlogging.h"
+
 #include <wpointer.h>
 #include <wsocket.h>
 #include <wsurface.h>
@@ -231,6 +233,19 @@ void handle_treeland_capture_context_v1_select_source([[maybe_unused]] wl_client
 {
     struct treeland_capture_context_v1 *context = capture_context_from_resource(resource);
     Q_ASSERT(context);
+
+    WSurface *maskSurface = nullptr;
+    if (mask) {
+        maskSurface = WSurface::fromHandle(wlr_surface_from_resource(mask));
+        if (!maskSurface) {
+            qCWarning(lcTlCapture) << "select_source: mask surface has no WSurface wrapper";
+            context->mask = nullptr;
+            treeland_capture_context_v1_send_source_failed(
+                resource, TREELAND_CAPTURE_CONTEXT_V1_SOURCE_FAILURE_OTHER);
+            return;
+        }
+    }
+
     if (source_hint) {
         context->sourceHint = source_hint;
     } else {
@@ -238,10 +253,7 @@ void handle_treeland_capture_context_v1_select_source([[maybe_unused]] wl_client
     }
     context->freeze = freeze;
     context->withCursor = with_cursor;
-    if (mask) {
-        context->mask = WSurface::fromHandle(wlr_surface_from_resource(mask));
-        Q_ASSERT(context->mask);
-    }
+    context->mask = maskSurface;
     Q_EMIT context->selectSource();
 }
 

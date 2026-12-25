@@ -4,10 +4,27 @@
 #include "core/waylandserver.h"
 #include "server-bridge.h"
 
+#include <QPointer>
+
 #include <wbackend.h>
+
+namespace {
+QPointer<LayerShellExtensionObjectV1> g_lastObject;
+}
 
 void protocol_test_setup(WaylandServer *server)
 {
-    Q_ASSERT(find_server_interface<LayerShellExtensionManagerInterfaceV1>(server));
+    auto *manager = find_server_interface<LayerShellExtensionManagerInterfaceV1>(server);
+    Q_ASSERT(manager);
     add_headless_output(server->backend(), false);
+    QObject::connect(manager,
+                     &LayerShellExtensionManagerInterfaceV1::objectCreated,
+                     [](LayerShellExtensionObjectV1 *object) {
+                         g_lastObject = object;
+                     });
+}
+
+extern "C" void lse_query_object_alive(void *data)
+{
+    *static_cast<int *>(data) = g_lastObject ? 1 : 0;
 }

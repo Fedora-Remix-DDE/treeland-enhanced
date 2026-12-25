@@ -47,6 +47,9 @@ WSurface *WallpaperSurface::surface() const
 QRect WallpaperSurface::getContentGeometry() const
 {
     W_DC(WallpaperSurface);
+    if (!d->interface->surfaceResource()) {
+        return QRect();
+    }
     wlr_surface *surface = wlr_surface_from_resource(d->interface->surfaceResource());
     if (!surface) {
         return QRect();

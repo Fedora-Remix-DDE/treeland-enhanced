@@ -15,6 +15,7 @@ WAYLIB_SERVER_USE_NAMESPACE
 namespace {
 DDEShellSurfaceV2 *g_shellSurface = nullptr;
 DDEShellManagerInterfaceV2 *g_manager = nullptr;
+int g_createdCount = 0;
 }
 
 void protocol_test_setup(WaylandServer *server)
@@ -26,6 +27,7 @@ void protocol_test_setup(WaylandServer *server)
     QObject::connect(manager, &DDEShellManagerInterfaceV2::surfaceCreated,
                      [](DDEShellSurfaceV2 *surface) {
                          g_shellSurface = surface;
+                         ++g_createdCount;
                          QObject::connect(surface, &QObject::destroyed, [surface] {
                              if (g_shellSurface == surface)
                                  g_shellSurface = nullptr;
@@ -64,6 +66,7 @@ extern "C" void dde_shell_v2_query_surface_state(void *data)
         state->cursor_y = cursor->y();
     }
     state->duplicate_errors = g_manager ? g_manager->alreadyShellSurfaceErrorCount() : 0;
+    state->created_count = g_createdCount;
 }
 
 extern "C" void dde_shell_v2_user_set_always_on_top(void *data)

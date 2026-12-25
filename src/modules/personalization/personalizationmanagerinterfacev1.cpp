@@ -11,8 +11,11 @@
 
 #include "qwayland-server-treeland-personalization-manager-v1.h"
 
+#include <wayland-server-core.h>
+
 #include "core/waylandserver.h"
 #include "common/treelandlogging.h"
+#include "common/wlresourcedestroywatcher.h"
 #include "treelanduserconfig.hpp"
 
 #include <wlayersurface.h>
@@ -114,8 +117,6 @@ void PersonalizationManagerInterfaceV1Private::get_window_context(Resource *reso
         wl_resource_post_error(resource->handle, 0, "surface resource is NULL!");
         return;
     }
-    auto *wlrSurface = wlr_surface_from_resource(surface);
-
     wl_resource *windowContextResource = wl_resource_create(resource->client(),
                                                             &treeland_personalization_window_context_v1_interface,
                                                             resource->version(),
@@ -125,8 +126,7 @@ void PersonalizationManagerInterfaceV1Private::get_window_context(Resource *reso
         return;
     }
 
-    auto *context = new PersonalizationWindowContextV1(windowContextResource,
-                                                       wlrSurface);
+    auto *context = new PersonalizationWindowContextV1(windowContextResource, surface);
     s_windowContexts.append(context);
     QObject::connect(context, &QObject::destroyed, [context]() {
         s_windowContexts.removeOne(context);
@@ -203,11 +203,10 @@ class PersonalizationWindowContextV1Private
 public:
     PersonalizationWindowContextV1Private(PersonalizationWindowContextV1 *_q,
                                           wl_resource *resource,
-                                          wlr_surface *surface);
-    ~PersonalizationWindowContextV1Private() override = default;
+                                          wl_resource *surfaceResource);
 
     PersonalizationWindowContextV1 *q = nullptr;
-    wlr_surface *surface = nullptr;
+    WlResourceDestroyWatcher surfaceWatcher;
 
     int32_t backgroundType = 0;
     int32_t cornerRadius = 0;
@@ -228,10 +227,10 @@ protected:
 PersonalizationWindowContextV1Private::PersonalizationWindowContextV1Private(
     PersonalizationWindowContextV1 *_q,
     wl_resource *resource,
-    wlr_surface *_surface)
+    wl_resource *surfaceResource)
     : QtWaylandServer::treeland_personalization_window_context_v1(resource)
     , q(_q)
-    , surface(_surface)
+    , surfaceWatcher(surfaceResource)
 {
 }
 
@@ -247,12 +246,16 @@ void PersonalizationWindowContextV1Private::destroy(Resource *resource)
 
 void PersonalizationWindowContextV1Private::set_blend_mode([[maybe_unused]] Resource *resource, int32_t type)
 {
+    if (!surfaceWatcher.resource())
+        return;
     backgroundType = type;
     Q_EMIT q->backgroundTypeChanged();
 }
 
 void PersonalizationWindowContextV1Private::set_round_corner_radius([[maybe_unused]] Resource *resource, int32_t radius)
 {
+    if (!surfaceWatcher.resource())
+        return;
     cornerRadius = radius;
     Q_EMIT q->cornerRadiusChanged();
 }
@@ -266,6 +269,8 @@ void PersonalizationWindowContextV1Private::set_shadow([[maybe_unused]] Resource
                                                         int32_t b,
                                                         int32_t a)
 {
+    if (!surfaceWatcher.resource())
+        return;
     shadow = Shadow{ radius, QPoint{ offset_x, offset_y }, QColor{ r, g, b, a } };
     Q_EMIT q->shadowChanged();
 }
@@ -277,12 +282,16 @@ void PersonalizationWindowContextV1Private::set_border([[maybe_unused]] Resource
                                                         int32_t b,
                                                         int32_t a)
 {
+    if (!surfaceWatcher.resource())
+        return;
     border = Border{ width, QColor{ r, g, b, a } };
     Q_EMIT q->borderChanged();
 }
 
 void PersonalizationWindowContextV1Private::set_titlebar([[maybe_unused]] Resource *resource, int32_t mode)
 {
+    if (!surfaceWatcher.resource())
+        return;
     states.setFlag(
         PersonalizationWindowContextV1::WindowState::NoTitleBar,
         mode == TREELAND_PERSONALIZATION_WINDOW_CONTEXT_V1_ENABLE_MODE_DISABLE);
@@ -291,9 +300,9 @@ void PersonalizationWindowContextV1Private::set_titlebar([[maybe_unused]] Resour
 
 PersonalizationWindowContextV1::PersonalizationWindowContextV1(
     wl_resource *resource,
-    wlr_surface *surface)
+    wl_resource *surfaceResource)
     : QObject(nullptr)
-    , d(new PersonalizationWindowContextV1Private(this, resource, surface))
+    , d(new PersonalizationWindowContextV1Private(this, resource, surfaceResource))
 {
 }
 
@@ -306,7 +315,8 @@ wl_resource *PersonalizationWindowContextV1::resource() const
 
 wlr_surface *PersonalizationWindowContextV1::surface() const
 {
-    return d->surface;
+    wl_resource *surfaceResource = d->surfaceWatcher.resource();
+    return surfaceResource ? wlr_surface_from_resource(surfaceResource) : nullptr;
 }
 
 int32_t PersonalizationWindowContextV1::backgroundType() const
@@ -342,8 +352,10 @@ PersonalizationWindowContextV1 *PersonalizationWindowContextV1::get(wl_resource 
 
 PersonalizationWindowContextV1 *PersonalizationWindowContextV1::getWindowContext(WSurface *surface)
 {
+    if (!surface)
+        return nullptr;
     for (auto *context : std::as_const(s_windowContexts)) {
-        if (context->surface() == surface->handle()) {
+        if (context->surface() && context->surface() == surface->handle()) {
             return context;
         }
     }
@@ -1045,7 +1057,10 @@ Personalization::Personalization(WToplevelSurface *target,
     auto update = [this](PersonalizationWindowContextV1 *context) {
         assert(context);
 
-        if (context->surface() != m_target->surface()->handle()) {
+        wlr_surface *contextSurface = context->surface();
+        wlr_surface *targetSurface = m_target && m_target->surface()
+            ? m_target->surface()->handle() : nullptr;
+        if (!contextSurface || contextSurface != targetSurface) {
             return;
         }
 

@@ -12,10 +12,13 @@
 | --- | --- | --- |
 | 创建资源 | 为真实 output 与 `wl_surface` 创建 wallpaper 对象 | production manager 记录两个 wallpaper 资源 |
 | 状态事件 | 进入 failed/changed 服务端路径 | 客户端收到相应协议事件 |
+| 引用 surface 销毁 | 销毁与 wallpaper 关联的 `wl_surface` 后回读 `referenceWSurface()` | 返回空；不触碰已释放的 `wl_resource` 或崩溃 |
 
 ## 已证明的生产链路
 
-覆盖真实 output 绑定和 production manager 的 wallpaper 资源生命周期。
+覆盖真实 output 绑定和 production manager 的 wallpaper 资源生命周期，包括
+`referenceWSurface()` 的 surface 销毁监听：客户端销毁关联表面后，服务端读取引用返回空，
+不再解引用已销毁的 `wl_resource`。
 
 ## 未覆盖
 

@@ -62,3 +62,6 @@ ctest --test-dir build --output-on-failure -R '^test_treeland_input_manager_uinp
 - uinput 键盘的 repeat、NumLock 配置写入：当前 E 层的目标仅为热插拔 capability，不把
   虚拟设备配置当作用户输入或物理硬件行为。
 - `pointer_device_configuration` 的无设备错误路径：未验证。
+- settings/configuration 对象在 `wl_seat` 销毁后的 inert/报错路径（`seat()` 清空、
+  `get_pointer_configuration` 返回 `INVALID_OBJECT`、InputManager 跳过空 seat）：未建立
+  对应协议用例，需要真实 mouse/touchpad/keyboard capability 才能创建这些对象。

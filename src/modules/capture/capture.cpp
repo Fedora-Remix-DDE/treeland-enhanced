@@ -629,8 +629,9 @@ CaptureSourceSelector::CaptureSourceSelector(QQuickItem *parent)
             Qt::UniqueConnection);
     m_itemSelector->addCustomFilter([this](QQuickItem *item,
                                            [[maybe_unused]] ItemSelector::ItemTypes selectionHint) -> bool {
+        WSurface *mask = selectionMask();
         if (auto surfaceItemContent = qobject_cast<WSurfaceItemContent *>(item)) {
-            return surfaceItemContent->surface() != captureManager()->contextInSelection()->mask();
+            return surfaceItemContent->surface() != mask;
         } else if (auto surfaceItem = qobject_cast<WSurfaceItem *>(item)) {
             // The desktop (icon canvas) is a layer-shell surface: keep it out of
             // the selectable capture sources.
@@ -638,7 +639,7 @@ CaptureSourceSelector::CaptureSourceSelector(QQuickItem *parent)
             if (layerSurface && layerSurface->scope() == SurfaceWrapper::DesktopScope) {
                 return false;
             }
-            return surfaceItem->surface() != captureManager()->contextInSelection()->mask();
+            return surfaceItem->surface() != mask;
         } else {
             return true;
         }
@@ -758,7 +759,8 @@ void CaptureSourceSelector::createImage()
     } else {
         releaseMaskSurface();
     }
-    captureManager()->clearContextInSelection(captureManager()->contextInSelection());
+    if (CaptureManagerV1 *manager = captureManager())
+        manager->clearContextInSelection(manager->contextInSelection());
 }
 
 CaptureManagerV1 *CaptureSourceSelector::captureManager() const
@@ -782,12 +784,13 @@ void CaptureSourceSelector::setCaptureManager(CaptureManagerV1 *newCaptureManage
     }
     m_captureManager->setSelector(this);
     m_toolBarModel->updateModel();
-    Q_ASSERT(captureManager()->contextInSelection());
-    connect(captureManager()->contextInSelection(),
-            &CaptureContextV1::finishSelect,
-            this,
-            &CaptureSourceSelector::doneSelection,
-            Qt::UniqueConnection);
+    if (CaptureContextV1 *context = captureManager()->contextInSelection()) {
+        connect(context,
+                &CaptureContextV1::finishSelect,
+                this,
+                &CaptureSourceSelector::doneSelection,
+                Qt::UniqueConnection);
+    }
     Q_EMIT captureManagerChanged();
 }
 
@@ -897,9 +900,19 @@ void CaptureSourceSelector::setSelectedSource(CaptureSource *newSelectedSource, 
     qCDebug(lcTlCapture) << "Set selected source to" << newSelectedSource;
     m_selectedSource = newSelectedSource;
     if (m_selectedSource) {
-        m_captureManager->contextInSelection()->setSource(m_selectedSource, region);
+        CaptureManagerV1 *manager = captureManager();
+        CaptureContextV1 *context = manager ? manager->contextInSelection() : nullptr;
+        if (context)
+            context->setSource(m_selectedSource, region);
     }
     Q_EMIT selectedSourceChanged();
+}
+
+WSurface *CaptureSourceSelector::selectionMask() const
+{
+    CaptureManagerV1 *manager = captureManager();
+    CaptureContextV1 *context = manager ? manager->contextInSelection() : nullptr;
+    return context ? context->mask() : nullptr;
 }
 
 QDebug operator<<(QDebug debug, CaptureSource &captureSource)
@@ -911,8 +924,9 @@ QDebug operator<<(QDebug debug, CaptureSource &captureSource)
 void CaptureSourceSelector::componentComplete()
 {
     // Notify mask size now
-    if (captureManager()->maskShellSurface() && captureManager()->maskSurfaceWrapper()) {
-        m_canvas = captureManager()->maskSurfaceWrapper();
+    CaptureManagerV1 *manager = captureManager();
+    if (manager && manager->maskShellSurface() && manager->maskSurfaceWrapper()) {
+        m_canvas = manager->maskSurfaceWrapper();
         // QPointer only clears when the wrapper QObject is destroyed; the
         // wrapper can be invalidated (native surface gone) earlier. Forget it
         // at aboutToBeInvalidated so an invalidated canvas is never
@@ -920,13 +934,13 @@ void CaptureSourceSelector::componentComplete()
         connect(m_canvas, &SurfaceWrapper::aboutToBeInvalidated, this, [this]() {
             m_canvas = nullptr;
         });
-        m_captureManager->maskShellSurface()->resize(size().toSize());
-        if (m_captureManager->maskSurfaceWrapper()->container()) {
-            m_savedContainer = m_captureManager->maskSurfaceWrapper()->container();
-            m_captureManager->maskSurfaceWrapper()->container()->removeSurface(
-                m_captureManager->maskSurfaceWrapper());
+        manager->maskShellSurface()->resize(size().toSize());
+        if (manager->maskSurfaceWrapper()->container()) {
+            m_savedContainer = manager->maskSurfaceWrapper()->container();
+            manager->maskSurfaceWrapper()->container()->removeSurface(
+                manager->maskSurfaceWrapper());
         }
-        m_canvasContainer->addSurface(m_captureManager->maskSurfaceWrapper());
+        m_canvasContainer->addSurface(manager->maskSurfaceWrapper());
         m_canvas->setX(0);
         m_canvas->setY(0);
     }
@@ -1320,7 +1334,7 @@ bool CaptureSourceRegion::addViewportRegion(WOutputViewport *viewport, const QRe
 
 void CaptureSourceSelector::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry)
 {
-    if (m_captureManager->maskShellSurface()) {
+    if (m_captureManager && m_captureManager->maskShellSurface()) {
         m_captureManager->maskShellSurface()->resize(newGeometry.size().toSize());
     }
     SurfaceContainer::geometryChange(newGeometry, oldGeometry);

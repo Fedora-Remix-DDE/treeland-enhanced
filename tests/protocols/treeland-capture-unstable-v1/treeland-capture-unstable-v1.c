@@ -124,6 +124,26 @@ static const struct treeland_capture_context_v1_listener context_listener_c = {
     .source_failed = context_c_source_failed,
 };
 
+struct invalid_mask_state {
+    int failed;
+    uint32_t reason;
+};
+
+static void invalid_mask_source_failed(void *data,
+                                       struct treeland_capture_context_v1 *context,
+                                       uint32_t reason)
+{
+    (void)context;
+    struct invalid_mask_state *state = data;
+    state->failed = 1;
+    state->reason = reason;
+}
+
+static const struct treeland_capture_context_v1_listener invalid_mask_listener = {
+    .source_ready = context_source_ready,
+    .source_failed = invalid_mask_source_failed,
+};
+
 static int connect_client(struct test_ctx *ctx, const char *socket_name)
 {
     if (!client_connect(&ctx->connection, socket_name))
@@ -247,6 +267,51 @@ static int create_session_without_source_errors(struct test_ctx *ctx)
     return errored;
 }
 
+static int select_source_invalid_mask_fails(const char *socket_name)
+{
+    struct client_connection connection = {0};
+    if (!client_connect(&connection, socket_name))
+        return 0;
+
+    struct wl_compositor *compositor =
+        client_bind(&connection, "wl_compositor", &wl_compositor_interface, 1);
+    struct treeland_capture_manager_v1 *manager =
+        client_bind(&connection, "treeland_capture_manager_v1",
+                    &treeland_capture_manager_v1_interface, 1);
+    if (!compositor || !manager) {
+        client_disconnect(&connection);
+        return 0;
+    }
+
+    struct wl_surface *surface = wl_compositor_create_surface(compositor);
+    struct treeland_capture_context_v1 *context =
+        treeland_capture_manager_v1_get_context(manager);
+    if (!surface || !context) {
+        client_disconnect(&connection);
+        return 0;
+    }
+
+    struct invalid_mask_state state = {0};
+    treeland_capture_context_v1_add_listener(context, &invalid_mask_listener, &state);
+    treeland_capture_context_v1_select_source(
+        context, TREELAND_CAPTURE_CONTEXT_V1_SOURCE_TYPE_OUTPUT, 0, 0, surface);
+    const int ok = wl_display_roundtrip(connection.display) >= 0
+        && state.failed
+        && state.reason == TREELAND_CAPTURE_CONTEXT_V1_SOURCE_FAILURE_OTHER;
+
+    treeland_capture_context_v1_destroy(context);
+    wl_surface_destroy(surface);
+    treeland_capture_manager_v1_destroy(manager);
+    wl_compositor_destroy(compositor);
+    client_disconnect(&connection);
+    return ok;
+}
+
+static int invalid_mask_case(struct test_ctx *ctx)
+{
+    return select_source_invalid_mask_fails(ctx->socket_name);
+}
+
 static const struct test_case cases[] = {
     { "manager.get_context", get_context },
     { "context.select_source", select_source },
@@ -258,6 +323,7 @@ static const struct test_case cases[] = {
     { "context.event.no_source_failed_after_clear", no_source_failed_after_clear },
     { "context.capture_without_source_errors", capture_without_source_errors },
     { "context.create_session_without_source_errors", create_session_without_source_errors },
+    { "context.select_source_invalid_mask_fails", invalid_mask_case },
 };
 
 void test_cleanup(struct test_ctx *ctx)

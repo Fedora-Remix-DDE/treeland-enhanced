@@ -656,29 +656,34 @@ void ShellHandler::onXdgPopupSurfaceAdded(WXdgPopupSurface *surface)
                                       SurfaceWrapper::Type::XdgPopup);
 
     auto parent = surface->parentSurface();
-    auto parentWrapper = m_rootSurfaceContainer->getSurface(parent);
-    parentWrapper->addSubSurface(wrapper);
+    auto parentWrapper = parent ? m_rootSurfaceContainer->getSurface(parent) : nullptr;
+    if (parentWrapper && parentWrapper->container()) {
+        parentWrapper->addSubSurface(wrapper);
 
-    // When the `parent` is in a specific `container`. for example, when the parent's
-    // 'container' has a higher z-index than the `popup`, it is necessary to add the `popup`
-    // to the parent's `container` to ensure that the `popup` displays above it's `parent`.
-    QQuickItem *ancestorContainer = parentWrapper->container();
-    while (ancestorContainer && ancestorContainer->parentItem() != m_popupContainer->parentItem()) {
-        ancestorContainer = ancestorContainer->parentItem();
-    }
-    if (ancestorContainer && ancestorContainer->z() > m_popupContainer->z()) {
-        // Set the z-index of the popup itself to ensure it is higher
-        // than other types of windows within the same container
-        wrapper->setZ(5);
-        parentWrapper->container()->addSurface(wrapper);
+        // When the `parent` is in a specific `container`. for example, when the parent's
+        // 'container' has a higher z-index than the `popup`, it is necessary to add the `popup`
+        // to the parent's `container` to ensure that the `popup` displays above it's `parent`.
+        QQuickItem *ancestorContainer = parentWrapper->container();
+        while (ancestorContainer && ancestorContainer->parentItem() != m_popupContainer->parentItem()) {
+            ancestorContainer = ancestorContainer->parentItem();
+        }
+        if (ancestorContainer && ancestorContainer->z() > m_popupContainer->z()) {
+            // Set the z-index of the popup itself to ensure it is higher
+            // than other types of windows within the same container
+            wrapper->setZ(5);
+            parentWrapper->container()->addSurface(wrapper);
+        } else {
+            m_popupContainer->addSurface(wrapper);
+        }
     } else {
+        qCWarning(lcTlShell) << "XdgPopup surface has no parent wrapper; using popup container";
         m_popupContainer->addSurface(wrapper);
     }
+    if (parentWrapper && !wrapper->ownsOutput())
+        wrapper->setOwnsOutput(parentWrapper->ownsOutput());
     // m_popupContainer is a Simple `SurfaceContainer`
     // Need to call `setHasInitializeContainer` manually
     wrapper->setHasInitializeContainer(true);
-    if (!wrapper->ownsOutput())
-        wrapper->setOwnsOutput(parentWrapper->ownsOutput());
     setupSurfaceActiveWatcher(wrapper);
 
     Q_ASSERT(wrapper->parentItem());

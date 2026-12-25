@@ -151,6 +151,25 @@ static int server_state_ok(struct test_ctx *ctx)
         && state.output_valid && state.has_username;
 }
 
+static int destroy_reference_surface(struct test_ctx *ctx)
+{
+    if (!ctx->test_surface)
+        return 0;
+    wl_surface_destroy(ctx->test_surface);
+    ctx->test_surface = NULL;
+    return 1;
+}
+
+static int reference_surface_cleared(struct test_ctx *ctx)
+{
+    (void)ctx;
+    struct wm_server_state state;
+    memset(&state, 0, sizeof(state));
+    if (!invoke_on_server_thread(wm_query_server_state, &state))
+        return 0;
+    return state.wallpaper_created && !state.reference_surface_valid;
+}
+
 static int emit_failed(struct test_ctx *ctx) { (void)ctx; return invoke_on_server_thread(wm_emit_failed, NULL); }
 static int failed_event_ok(struct test_ctx *ctx)
 {
@@ -177,6 +196,8 @@ static const struct test_case cases[] = {
     { "wallpaper.event.failed", failed_event_ok },
     { "server.emit_changed", emit_changed },
     { "wallpaper.event.changed", changed_event_ok },
+    { "surface.destroy_detaches_reference", destroy_reference_surface },
+    { "wallpaper.reference_surface_safe_after_destroy", reference_surface_cleared },
 };
 
 void test_cleanup(struct test_ctx *ctx)

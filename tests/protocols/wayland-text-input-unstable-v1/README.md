@@ -14,6 +14,7 @@
 | --- | --- | --- | --- |
 | 绑定全局 | 绑定 `zwp_text_input_manager_v1` | 资源创建成功 | P |
 | 创建 text_input | `create_text_input(seat)` | 返回非 NULL `zwp_text_input_v1` | P |
+| 裸 surface 激活 | `activate(seat, bare_surface)`，该 surface 无 `WSurface` 包装 | 忽略请求，不触发生产 `activate` 信号，不发送 `enter` | P |
 | 激活 | `activate(seat, surface)` | 无协议错误 | P |
 | **生产回读** | — | 回读真实 `WTextInputV1::activate` Q_SIGNAL 被触发 | **E** |
 | 焦点进入 | `activate(seat, surface)` | 收到一次 `enter`；fake IM 收到一次 `activate` | E |
@@ -33,6 +34,11 @@
 所以聚焦的 v1 text-input 会成为 `enabledTextInput`）。客户端按顺序记录
 `enter` / `preedit_string` / `commit_string` / `leave`，断言完整序列 `ekpkpl`：
 去掉空 preedit 转发分支后，用例在 stage 3 失败。
+
+激活前用例先创建一个没有 compositor 侧 `WSurface` 包装的裸 `wl_surface`，发送
+`activate(seat, bare_surface)` 并 roundtrip：生产 `WTextInputV1::activate` 信号不能
+触发，客户端不能收到 `enter`。这覆盖了 `WSurface::fromHandle()` 为空时旧实现触发
+`Q_ASSERT(wSurface)` 或安装空 focused surface 的客户端可触发崩溃路径。
 
 ## 已知边界 / 下一项结果
 

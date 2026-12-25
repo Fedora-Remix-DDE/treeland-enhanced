@@ -10,6 +10,7 @@
 
 #include "qwayland-server-treeland-dde-shell-v1.h"
 
+#include "common/wlresourcedestroywatcher.h"
 #include "core/waylandserver.h"
 
 #include <wsurface.h>
@@ -17,6 +18,8 @@
 #include <woutput.h>
 
 #include <wayland-server.h>
+
+#include <QPointer>
 
 static QList<DDEShellSurfaceInterface *> s_shellSurfaces;
 static QList<DDEActiveInterface *> s_ddeActives;
@@ -252,7 +255,7 @@ public:
                                     wl_resource *resource);
 
     DDEShellSurfaceInterface *q;
-    wl_resource *surfaceResource{ nullptr };
+    WlResourceDestroyWatcher surfaceWatcher;
     std::optional<QPoint> surfacePos;
     std::optional<DDEShellSurfaceInterface::Role> role;
     // if m_yOffset has_value, preventing surface from being displayed beyond
@@ -287,7 +290,7 @@ DDEShellSurfaceInterfacePrivate::DDEShellSurfaceInterfacePrivate(DDEShellSurface
                                                                  wl_resource *resource)
     : QtWaylandServer::treeland_dde_shell_surface_v1(resource)
     , q(_q)
-    , surfaceResource(surface)
+    , surfaceWatcher(surface)
 {
 }
 
@@ -305,6 +308,8 @@ void DDEShellSurfaceInterfacePrivate::set_surface_position([[maybe_unused]] Reso
     int32_t x,
     int32_t y)
 {
+    if (!surfaceWatcher.resource())
+        return;
     QPoint pos(x, y);
 
     if (surfacePos == pos) {
@@ -318,6 +323,8 @@ void DDEShellSurfaceInterfacePrivate::set_surface_position([[maybe_unused]] Reso
 void DDEShellSurfaceInterfacePrivate::set_role(Resource *resource,
                                                uint32_t value)
 {
+    if (!surfaceWatcher.resource())
+        return;
     DDEShellSurfaceInterface::Role newRole;
     switch (value) {
     case QtWaylandServer::treeland_dde_shell_surface_v1::role::role_overlay:
@@ -342,6 +349,8 @@ void DDEShellSurfaceInterfacePrivate::set_role(Resource *resource,
 void DDEShellSurfaceInterfacePrivate::set_auto_placement([[maybe_unused]] Resource *resource,
                                                          uint32_t y_offset)
 {
+    if (!surfaceWatcher.resource())
+        return;
     if (y_offset == yOffset) {
         return;
     }
@@ -353,6 +362,8 @@ void DDEShellSurfaceInterfacePrivate::set_auto_placement([[maybe_unused]] Resour
 void DDEShellSurfaceInterfacePrivate::set_skip_switcher([[maybe_unused]] Resource *resource,
                                                         uint32_t skip)
 {
+    if (!surfaceWatcher.resource())
+        return;
     if (skip == skipSwitcher) {
         return;
     }
@@ -364,6 +375,8 @@ void DDEShellSurfaceInterfacePrivate::set_skip_switcher([[maybe_unused]] Resourc
 void DDEShellSurfaceInterfacePrivate::set_skip_dock_preview([[maybe_unused]] Resource *resource,
                                                             uint32_t skip)
 {
+    if (!surfaceWatcher.resource())
+        return;
     if (skip == skipDockPreView) {
         return;
     }
@@ -375,6 +388,8 @@ void DDEShellSurfaceInterfacePrivate::set_skip_dock_preview([[maybe_unused]] Res
 void DDEShellSurfaceInterfacePrivate::set_skip_muti_task_view([[maybe_unused]] Resource *resource,
                                                               uint32_t skip)
 {
+    if (!surfaceWatcher.resource())
+        return;
     if (skip == skipMutiTaskView) {
         return;
     }
@@ -386,6 +401,8 @@ void DDEShellSurfaceInterfacePrivate::set_skip_muti_task_view([[maybe_unused]] R
 void DDEShellSurfaceInterfacePrivate::set_accept_keyboard_focus([[maybe_unused]] Resource *resource,
                                                                 uint32_t accept)
 {
+    if (!surfaceWatcher.resource())
+        return;
     if (accept == acceptKeyboardFocus) {
         return;
     }
@@ -403,7 +420,10 @@ DDEShellSurfaceInterface::~DDEShellSurfaceInterface() = default;
 
 WSurface *DDEShellSurfaceInterface::wSurface() const
 {
-    return WSurface::fromHandle(wlr_surface_from_resource(d->surfaceResource));
+    wl_resource *surfaceResource = d->surfaceWatcher.resource();
+    if (!surfaceResource)
+        return nullptr;
+    return WSurface::fromHandle(wlr_surface_from_resource(surfaceResource));
 }
 
 bool DDEShellSurfaceInterface::ddeShellSurfaceIsMappedToWsurface(const WSurface *surface)
@@ -448,6 +468,9 @@ bool DDEShellSurfaceInterface::acceptKeyboardFocus() const
 
 DDEShellSurfaceInterface *DDEShellSurfaceInterface::get(wl_resource *native)
 {
+    if (!native)
+        return nullptr;
+
     WSurface *surface = WSurface::fromHandle(wlr_surface_from_resource(native));
     if (surface) {
         return DDEShellSurfaceInterface::get(surface);
@@ -458,6 +481,8 @@ DDEShellSurfaceInterface *DDEShellSurfaceInterface::get(wl_resource *native)
 
 DDEShellSurfaceInterface *DDEShellSurfaceInterface::get(WSurface *surface)
 {
+    if (!surface)
+        return nullptr;
     for (DDEShellSurfaceInterface *shellSurface : std::as_const(s_shellSurfaces)) {
         if (shellSurface->wSurface() == surface) {
             return shellSurface;
@@ -473,7 +498,7 @@ public:
     DDEActiveInterfacePrivate(DDEActiveInterface *_q, wl_resource *_seat, wl_resource *resource);
 
     DDEActiveInterface *q;
-    wl_resource *seatResouce{ nullptr };
+    QPointer<WSeat> wseat;
 
 protected:
     void destroy_resource([[maybe_unused]] Resource *resource) override;
@@ -485,8 +510,12 @@ DDEActiveInterfacePrivate::DDEActiveInterfacePrivate(DDEActiveInterface *_q,
                                                      wl_resource *resource)
     : QtWaylandServer::treeland_dde_active_v1(resource)
     , q(_q)
-    , seatResouce(_seat)
 {
+    if (_seat) {
+        auto *seatClient = wlr_seat_client_from_resource(_seat);
+        if (seatClient && seatClient->seat)
+            wseat = WSeat::fromHandle(seatClient->seat);
+    }
 }
 
 void DDEActiveInterfacePrivate::destroy_resource([[maybe_unused]] Resource *resource)
@@ -508,9 +537,7 @@ DDEActiveInterface::~DDEActiveInterface() = default;
 
 WSeat *DDEActiveInterface::seat() const
 {
-    auto wlrSeat =
-        static_cast<struct wlr_seat_client *>(wl_resource_get_user_data(d->seatResouce))->seat;
-    return WSeat::fromHandle(wlrSeat);
+    return d->wseat.data();
 }
 
 void DDEActiveInterface::sendActiveIn(uint32_t reason)

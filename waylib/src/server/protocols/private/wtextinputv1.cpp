@@ -3,6 +3,7 @@
 
 #include "wtextinputv1_p.h"
 #include "winputmethodv2_p.h"
+#include "wayliblogging.h"
 #include "wseat.h"
 #include "wsurface.h"
 #include "wsocket.h"
@@ -231,20 +232,31 @@ WTextInputV1::WTextInputV1(QObject *parent)
 }
 
 static WTextInputV1 *text_input_from_resource(wl_resource *resource);
-void text_input_handle_activate([[maybe_unused]] wl_client *client,
+void text_input_handle_activate(wl_client *client,
                                 wl_resource *resource,
                                 wl_resource *seat,
                                 wl_resource *surface)
 {
-    wlr_seat_client *seat_client =  wlr_seat_client_from_resource(seat);
-    WSeat *wSeat = WSeat::fromHandle(seat_client->seat);
-    Q_ASSERT(wSeat);
+    wlr_seat_client *seat_client = wlr_seat_client_from_resource(seat);
+    WSeat *wSeat = (seat_client && seat_client->seat)
+        ? WSeat::fromHandle(seat_client->seat) : nullptr;
+    if (!wSeat) {
+        qCWarning(lcWlTextInput) << "Client" << client
+                                 << "activated text input on a seat without WSeat";
+        return;
+    }
+
     WTextInputV1 *text_input = text_input_from_resource(resource);
     auto d = text_input->d_func();
     bool seat_changed = (text_input->seat() != wSeat);
     wlr_surface *focused_surface = wlr_surface_from_resource(surface);
     WSurface *wSurface = WSurface::fromHandle(focused_surface);
-    Q_ASSERT(wSurface);
+    if (!wSurface) {
+        qCWarning(lcWlTextInput) << "Client" << client
+                                 << "activated text input on surface" << surface
+                                 << "without WSurface wrapper; ignoring";
+        return;
+    }
     bool focus_changed = (text_input->focusedSurface() != wSurface);
     if (seat_changed) {
         d->seat = wSeat;
@@ -267,7 +279,8 @@ void text_input_handle_deactivate([[maybe_unused]] wl_client *client,
     WTextInputV1 *text_input = text_input_from_resource(resource);
     auto d = text_input->d_func();
     wlr_seat_client *seat_client = wlr_seat_client_from_resource(seat);
-    WSeat *wSeat = WSeat::fromHandle(seat_client->seat);
+    WSeat *wSeat = (seat_client && seat_client->seat)
+        ? WSeat::fromHandle(seat_client->seat) : nullptr;
     if (!wSeat || wSeat != text_input->seat())
         return;
 

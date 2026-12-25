@@ -5,6 +5,7 @@
 
 #include "qwayland-server-treeland-dde-shell-unstable-v2.h"
 
+#include "common/wlresourcedestroywatcher.h"
 #include "core/waylandserver.h"
 #include "output.h"
 #include "rootsurfacecontainer.h"
@@ -14,8 +15,6 @@
 #include <woutput.h>
 
 #include <wayland-server.h>
-
-#include <cstring>
 
 #define MAX_CURSOR_PLACEMENT_OFFSET 10000
 
@@ -123,10 +122,9 @@ public:
     DDEShellSurfaceV2Private(DDEShellSurfaceV2 *_q,
                              wl_resource *surface,
                              wl_resource *resource);
-    ~DDEShellSurfaceV2Private() override;
 
     DDEShellSurfaceV2 *q;
-    wl_resource *surfaceResource{ nullptr };
+    WlResourceDestroyWatcher surfaceWatcher;
     DDEShellSurfaceV2::Role role = DDEShellSurfaceV2::OVERLAY;
     // Exactly one of the two placement hints has a value: the most recently
     // sent request decides the placement mode.
@@ -155,11 +153,9 @@ DDEShellSurfaceV2Private::DDEShellSurfaceV2Private(DDEShellSurfaceV2 *_q,
                                                    wl_resource *resource)
     : QtWaylandServer::treeland_dde_shell_surface_v2(resource)
     , q(_q)
-    , surfaceResource(surface)
+    , surfaceWatcher(surface)
 {
 }
-
-DDEShellSurfaceV2Private::~DDEShellSurfaceV2Private() = default;
 
 void DDEShellSurfaceV2Private::destroy_resource([[maybe_unused]] Resource *resource)
 {
@@ -173,6 +169,8 @@ void DDEShellSurfaceV2Private::destroy([[maybe_unused]] Resource *resource)
 
 void DDEShellSurfaceV2Private::set_role(Resource *resource, uint32_t value)
 {
+    if (!surfaceWatcher.resource())
+        return;
     if (!treeland_dde_shell_surface_v2_role_is_valid(value, resource->version())) {
         wl_resource_post_error(resource->handle,
                                0,
@@ -189,6 +187,8 @@ void DDEShellSurfaceV2Private::set_position_hint([[maybe_unused]] Resource *reso
                                                  int32_t x,
                                                  int32_t y)
 {
+    if (!surfaceWatcher.resource())
+        return;
     QPoint anchor;
     if (output) {
         auto *wOutput = WOutput::fromHandle(wlr_output_from_resource(output));
@@ -219,6 +219,8 @@ void DDEShellSurfaceV2Private::set_cursor_placement_hint([[maybe_unused]] Resour
                                                          int32_t x_offset,
                                                          int32_t y_offset)
 {
+    if (!surfaceWatcher.resource())
+        return;
     // Reject out-of-range offsets so a bad client request cannot wrap into a
     // bogus placement or misplace the surface beyond any screen. Negative
     // offsets are valid (e.g. placing the surface above the cursor).
@@ -247,6 +249,8 @@ void DDEShellSurfaceV2Private::set_cursor_placement_hint([[maybe_unused]] Resour
 void DDEShellSurfaceV2Private::set_skip_flags([[maybe_unused]] Resource *resource,
                                               uint32_t flags)
 {
+    if (!surfaceWatcher.resource())
+        return;
     if (skipFlags == flags) {
         return;
     }
@@ -258,6 +262,8 @@ void DDEShellSurfaceV2Private::set_skip_flags([[maybe_unused]] Resource *resourc
 void DDEShellSurfaceV2Private::set_accept_keyboard_focus([[maybe_unused]] Resource *resource,
                                                          uint32_t accept)
 {
+    if (!surfaceWatcher.resource())
+        return;
     const bool newAccept = accept != 0;
     if (acceptKeyboardFocus == newAccept) {
         return;
@@ -276,7 +282,10 @@ DDEShellSurfaceV2::~DDEShellSurfaceV2() = default;
 
 WSurface *DDEShellSurfaceV2::wSurface() const
 {
-    return WSurface::fromHandle(wlr_surface_from_resource(d->surfaceResource));
+    wl_resource *surfaceResource = d->surfaceWatcher.resource();
+    if (!surfaceResource)
+        return nullptr;
+    return WSurface::fromHandle(wlr_surface_from_resource(surfaceResource));
 }
 
 DDEShellSurfaceV2::Role DDEShellSurfaceV2::role() const
@@ -317,10 +326,7 @@ bool DDEShellSurfaceV2::acceptKeyboardFocus() const
 
 DDEShellSurfaceV2 *DDEShellSurfaceV2::get(wl_resource *native)
 {
-    // wlr_surface_from_resource asserts on a null or non-wl_surface resource;
-    // validate first so callers inspecting another resource get null instead
-    // of aborting the server.
-    if (!native || strcmp(wl_resource_get_class(native), wl_surface_interface.name) != 0)
+    if (!native)
         return nullptr;
 
     WSurface *surface = WSurface::fromHandle(wlr_surface_from_resource(native));
@@ -340,8 +346,13 @@ DDEShellSurfaceV2 *DDEShellSurfaceV2::get(WSurface *surface)
 
 DDEShellSurfaceV2 *DDEShellSurfaceV2::getByWlrSurface(wlr_surface *handle)
 {
+    if (!handle)
+        return nullptr;
     for (DDEShellSurfaceV2 *shellSurface : std::as_const(s_shellSurfacesV2)) {
-        if (wlr_surface_from_resource(shellSurface->d->surfaceResource) == handle) {
+        wl_resource *surfaceResource = shellSurface->d->surfaceWatcher.resource();
+        if (!surfaceResource)
+            continue;
+        if (wlr_surface_from_resource(surfaceResource) == handle) {
             return shellSurface;
         }
     }

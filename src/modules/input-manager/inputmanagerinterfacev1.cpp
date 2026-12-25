@@ -5,6 +5,7 @@
 #include "qwayland-server-treeland-input-manager-unstable-v1.h"
 #include "core/waylandserver.h"
 #include "common/treelandlogging.h"
+#include "common/wlresourcedestroywatcher.h"
 
 #include <wbackend.h>
 #include <winputdevice.h>
@@ -15,6 +16,21 @@
 // wl_display.error no_object — added in wayland-server 1.23
 #define WL_DISPLAY_ERROR_NO_OBJECT 4
 #endif
+
+namespace {
+
+WSeat *seatFromResource(wl_resource *seat)
+{
+    if (!seat)
+        return nullptr;
+
+    auto *seatClient = wlr_seat_client_from_resource(seat);
+    if (!seatClient || !seatClient->seat)
+        return nullptr;
+    return WSeat::fromHandle(seatClient->seat);
+}
+
+} // namespace
 
 static QList<MouseSettingsInterfaceV1 *> s_mouseSettings;
 static QList<TouchpadSettingsInterfaceV1 *> s_touchpadSettings;
@@ -327,7 +343,7 @@ public:
                                         wl_resource *_seat);
 
     PointerDeviceConfigurationV1 *q = nullptr;
-    wl_resource *seat = nullptr;
+    WlResourceDestroyWatcher seatWatcher;
 
     PointerDeviceConfigurationV1::ChangeFlags pendingChanges =
         PointerDeviceConfigurationV1::NoChange;
@@ -361,7 +377,7 @@ PointerDeviceConfigurationV1Private::PointerDeviceConfigurationV1Private(Pointer
                                                                          wl_resource *_seat)
     : QtWaylandServer::treeland_pointer_device_configuration_v1(resource)
     , q(_q)
-    , seat(_seat)
+    , seatWatcher(_seat)
 {
 }
 
@@ -645,15 +661,12 @@ bool PointerDeviceConfigurationV1::tapToClick() const
 
 wl_resource *PointerDeviceConfigurationV1::seat() const
 {
-    return d->seat;
+    return d->seatWatcher.resource();
 }
 
 WSeat *PointerDeviceConfigurationV1::wSeat() const
 {
-    struct wlr_seat_client *seat_client =
-        wlr_seat_client_from_resource(seat());
-    Q_ASSERT_X(seat_client, __func__, "PointerDeviceConfigurationV1 get wlr_seat_client failed.");
-    return WSeat::fromHandle(seat_client->seat);
+    return seatFromResource(seat());
 }
 
 class MouseSettingsInterfaceV1Private : public QtWaylandServer::treeland_mouse_settings_v1
@@ -664,7 +677,7 @@ public:
                                     wl_resource *_seat);
 
     MouseSettingsInterfaceV1 *q = nullptr;
-    wl_resource *seat = nullptr;
+    WlResourceDestroyWatcher seatWatcher;
     PointerDeviceConfigurationV1 *activeConfig = nullptr;
 
 protected:
@@ -678,7 +691,7 @@ MouseSettingsInterfaceV1Private::MouseSettingsInterfaceV1Private(MouseSettingsIn
                                                                  wl_resource *_seat)
     : QtWaylandServer::treeland_mouse_settings_v1(resource)
     , q(_q)
-    , seat(_seat)
+    , seatWatcher(_seat)
 {
 }
 
@@ -707,6 +720,12 @@ void MouseSettingsInterfaceV1Private::get_pointer_configuration(Resource *resour
         return;
     }
 
+    if (!seatWatcher.resource()) {
+        wl_resource_post_error(resource->handle, WL_DISPLAY_ERROR_INVALID_OBJECT,
+                               "associated wl_seat has been destroyed");
+        return;
+    }
+
     wl_resource *configResource = wl_resource_create(resource->client(),
                                                      &treeland_pointer_device_configuration_v1_interface,
                                                      resource->version(),
@@ -716,7 +735,7 @@ void MouseSettingsInterfaceV1Private::get_pointer_configuration(Resource *resour
         return;
     }
 
-    auto *config = new PointerDeviceConfigurationV1(configResource, seat);
+    auto *config = new PointerDeviceConfigurationV1(configResource, seatWatcher.resource());
     activeConfig = config;
 
     QObject::connect(config, &QObject::destroyed, q, [this]() {
@@ -738,15 +757,12 @@ MouseSettingsInterfaceV1::~MouseSettingsInterfaceV1() = default;
 
 wl_resource *MouseSettingsInterfaceV1::seat() const
 {
-    return d->seat;
+    return d->seatWatcher.resource();
 }
 
 WSeat *MouseSettingsInterfaceV1::wSeat() const
 {
-    struct wlr_seat_client *seat_client =
-        wlr_seat_client_from_resource(seat());
-    Q_ASSERT_X(seat_client, __func__, "MouseSettingsInterfaceV1 get wlr_seat_client failed.");
-    return WSeat::fromHandle(seat_client->seat);
+    return seatFromResource(seat());
 }
 
 class TouchpadSettingsInterfaceV1Private : public QtWaylandServer::treeland_touchpad_settings_v1
@@ -757,7 +773,7 @@ public:
                                        wl_resource *_seat);
 
     TouchpadSettingsInterfaceV1 *q = nullptr;
-    wl_resource *seat = nullptr;
+    WlResourceDestroyWatcher seatWatcher;
     PointerDeviceConfigurationV1 *activeConfig = nullptr;
 
 protected:
@@ -771,7 +787,7 @@ TouchpadSettingsInterfaceV1Private::TouchpadSettingsInterfaceV1Private(TouchpadS
                                                                        wl_resource *_seat)
     : QtWaylandServer::treeland_touchpad_settings_v1(resource)
     , q(_q)
-    , seat(_seat)
+    , seatWatcher(_seat)
 {
 }
 
@@ -800,6 +816,12 @@ void TouchpadSettingsInterfaceV1Private::get_pointer_configuration(Resource *res
         return;
     }
 
+    if (!seatWatcher.resource()) {
+        wl_resource_post_error(resource->handle, WL_DISPLAY_ERROR_INVALID_OBJECT,
+                               "associated wl_seat has been destroyed");
+        return;
+    }
+
     wl_resource *configResource = wl_resource_create(resource->client(),
                                                      &treeland_pointer_device_configuration_v1_interface,
                                                      resource->version(),
@@ -809,7 +831,7 @@ void TouchpadSettingsInterfaceV1Private::get_pointer_configuration(Resource *res
         return;
     }
 
-    auto *config = new PointerDeviceConfigurationV1(configResource, seat);
+    auto *config = new PointerDeviceConfigurationV1(configResource, seatWatcher.resource());
     activeConfig = config;
 
     QObject::connect(config, &QObject::destroyed, q, [this]() {
@@ -831,15 +853,12 @@ TouchpadSettingsInterfaceV1::~TouchpadSettingsInterfaceV1() = default;
 
 wl_resource *TouchpadSettingsInterfaceV1::seat() const
 {
-    return d->seat;
+    return d->seatWatcher.resource();
 }
 
 WSeat *TouchpadSettingsInterfaceV1::wSeat() const
 {
-    struct wlr_seat_client *seat_client =
-        wlr_seat_client_from_resource(seat());
-    Q_ASSERT_X(seat_client, __func__, "TouchpadSettingsInterfaceV1 get wlr_seat_client failed.");
-    return WSeat::fromHandle(seat_client->seat);
+    return seatFromResource(seat());
 }
 
 class KeyboardSettingsInterfaceV1Private : public QtWaylandServer::treeland_keyboard_settings_v1
@@ -850,7 +869,7 @@ public:
                                        wl_resource *_seat);
 
     KeyboardSettingsInterfaceV1 *q = nullptr;
-    wl_resource *seat = nullptr;
+    WlResourceDestroyWatcher seatWatcher;
 
     KeyboardSettingsInterfaceV1::ChangeFlags pendingChanges =
         KeyboardSettingsInterfaceV1::NoChange;
@@ -882,7 +901,7 @@ KeyboardSettingsInterfaceV1Private::KeyboardSettingsInterfaceV1Private(KeyboardS
                                                                        wl_resource *_seat)
     : QtWaylandServer::treeland_keyboard_settings_v1(resource)
     , q(_q)
-    , seat(_seat)
+    , seatWatcher(_seat)
 {
 }
 
@@ -1058,13 +1077,10 @@ const QString &KeyboardSettingsInterfaceV1::xkbOptions() const
 
 wl_resource *KeyboardSettingsInterfaceV1::seat() const
 {
-    return d->seat;
+    return d->seatWatcher.resource();
 }
 
 WSeat *KeyboardSettingsInterfaceV1::wSeat() const
 {
-    struct wlr_seat_client *seat_client =
-        wlr_seat_client_from_resource(seat());
-    Q_ASSERT_X(seat_client, __func__, "KeyboardSettingsInterfaceV1 get wlr_seat_client failed.");
-    return WSeat::fromHandle(seat_client->seat);
+    return seatFromResource(seat());
 }

@@ -264,6 +264,7 @@ int protocol_test_run(const char *socket_name) {
 	struct text_input_v1_events events = { 0 };
 	struct input_method_state im_state = { 0 };
 	struct wl_seat *seat = NULL;
+	struct wl_surface *bare_surface = NULL;
 	struct zwp_text_input_manager_v1 *manager = NULL;
 	struct zwp_text_input_v1 *ti = NULL;
 	struct wl_seat *im_seat = NULL;
@@ -310,6 +311,34 @@ int protocol_test_run(const char *socket_name) {
 		goto failed;
 	}
 	zwp_text_input_v1_add_listener(ti, &ti_listener, &events);
+
+	/* A buggy client may activate on a bare wl_surface that has no compositor
+	 * WSurface wrapper. The compositor must ignore the request instead of
+	 * asserting or installing a null focused surface. */
+	bare_surface = wl_compositor_create_surface(tc.compositor);
+	if (!bare_surface) {
+		TEST_ERROR("text-input-v1: failed to create bare surface\n");
+		goto failed;
+	}
+	zwp_text_input_v1_activate(ti, seat, bare_surface);
+	if (wl_display_roundtrip(conn.display) < 0)
+		goto failed;
+	if (events.enter != 0) {
+		TEST_ERROR("text-input-v1: bare surface unexpectedly received enter=%u\n",
+		           events.enter);
+		goto failed;
+	}
+	if (read_server(&srv))
+		goto failed;
+	if (!srv.valid || srv.activated) {
+		TEST_ERROR("text-input-v1: bare surface activation reached WTextInputV1 "
+		           "(valid=%d activated=%d)\n", srv.valid, srv.activated);
+		goto failed;
+	}
+	wl_surface_destroy(bare_surface);
+	bare_surface = NULL;
+	if (wl_display_roundtrip(conn.display) < 0)
+		goto failed;
 
 	/* The input method must exist before the text input is activated, so that
 	 * activating it activates the input method. */
@@ -444,6 +473,8 @@ failed:
 		zwp_text_input_manager_v1_destroy(manager);
 	if (im_seat)
 		wl_seat_destroy(im_seat);
+	if (bare_surface)
+		wl_surface_destroy(bare_surface);
 	if (tc.surface)
 		xdg_toplevel_client_destroy(&tc);
 	if (seat)

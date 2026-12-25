@@ -36,6 +36,7 @@ v2 适配期间 v1 全局对象保留并行注册；本测试只覆盖
 | skip 位域 | `set_skip_flags(0x7)` 后 `set_skip_flags(0)` | 服务端 skipFlags 依次为 7、0 |
 | 键盘焦点 | `set_accept_keyboard_focus(0)` | 服务端 acceptKeyboardFocus 为 false |
 | 销毁 | `destroy` 后重新 `get_shell_surface` | 资源销毁后允许重建 |
+| wl_surface 销毁 | 创建 shell surface 后只销毁 `wl_surface` | shell surface 对象变为 detached/inert；后续请求被忽略且不触发 role 通知；查找跳过该对象，新 surface 可创建新对象 |
 | 重复创建 | 对同一 `wl_surface` 二次 `get_shell_surface` | 合成器抛出 `already_shell_surface`（服务端错误计数器断言），客户端连接被终止 |
 
 ## 已知边界
@@ -48,7 +49,10 @@ Treeland 的窗口菜单将 Overlay 窗口的「总在最上」显示为已勾�
 
 服务端不在 wl_surface 销毁时自动回收 shell surface（本质是设置 SurfaceWrapper
 的协议对象，生命周期随 SurfaceWrapper 走）；`ShellHandler::onXdgToplevelSurfaceRemoved`
-统一清理未创建 wrapper 场景下残留的 dde-shell 对象。角色、用户置顶状态及真实 z 层级已通过 mapped XDG 窗口验证；skip 布尔量和
+统一清理未创建 wrapper 场景下残留的 dde-shell 对象。wl_surface 销毁后，协议对象通过
+资源销毁监听器清除悬空引用并进入 inert 状态：客户端继续发送的请求被忽略，
+`get_shell_surface` 查找跳过已 detach 对象，避免解引用已释放的 `wl_resource`。
+角色、用户置顶状态及真实 z 层级已通过 mapped XDG 窗口验证；skip 布尔量和
 `clientRequstPos`/光标放置的 wrapper 集成仍未覆盖。
 
 ## TODO

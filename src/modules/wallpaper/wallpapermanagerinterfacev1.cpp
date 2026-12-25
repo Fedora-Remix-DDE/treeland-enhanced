@@ -5,6 +5,7 @@
 #include "session/session.h"
 #include "qwayland-server-treeland-wallpaper-manager-unstable-v1.h"
 #include "workspace.h"
+#include "common/wlresourcedestroywatcher.h"
 #include "core/waylandserver.h"
 
 #include <pwd.h>
@@ -14,6 +15,8 @@
 
 #include <woutput.h>
 #include <wsocket.h>
+
+#include <wayland-server-core.h>
 
 #include <QPointer>
 
@@ -137,7 +140,7 @@ public:
     QPointer<WOutput> wOutput;
     QString userName;
     wl_resource *resource = nullptr;
-    wl_resource *refSurfaceResource = nullptr;
+    WlResourceDestroyWatcher refSurfaceWatcher;
 
 protected:
     void destroy_resource(Resource *resource) override;
@@ -156,7 +159,7 @@ TreelandWallpaperInterfaceV1Private::TreelandWallpaperInterfaceV1Private(Treelan
     , wOutput(output)
     , userName(name)
     , resource(_resource)
-    , refSurfaceResource(refsurface)
+    , refSurfaceWatcher(refsurface)
 {
 }
 
@@ -206,11 +209,12 @@ TreelandWallpaperInterfaceV1::~TreelandWallpaperInterfaceV1() = default;
 
 WSurface *TreelandWallpaperInterfaceV1::referenceWSurface() const
 {
-    if (!d->refSurfaceResource) {
+    wl_resource *surfaceResource = d->refSurfaceWatcher.resource();
+    if (!surfaceResource) {
         return nullptr;
     }
 
-    return WSurface::fromHandle(wlr_surface_from_resource(d->refSurfaceResource));
+    return WSurface::fromHandle(wlr_surface_from_resource(surfaceResource));
 }
 
 QString TreelandWallpaperInterfaceV1::userName() const

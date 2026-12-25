@@ -37,6 +37,8 @@ extern "C" void wm_query_server_state(void *data)
     state->second_created = g_wallpaper2 != nullptr;
     state->output_valid = g_wallpaper && g_wallpaper->wOutput() != nullptr;
     state->has_username = g_wallpaper && !g_wallpaper->userName().isEmpty();
+    state->reference_surface_valid = g_wallpaper
+        && g_wallpaper->referenceWSurface() != nullptr;
 }
 
 extern "C" void wm_emit_failed(void *)

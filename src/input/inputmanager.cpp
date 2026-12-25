@@ -120,7 +120,13 @@ bool InputManager::initializeKeyboardSettings(KeyboardSettingsInterfaceV1 *inter
     if (interface->property("_treelandKeyboardSettingsInitialized").toBool())
         return true;
 
-    auto *seatConfig = seatUserConfig(interface->wSeat());
+    WSeat *seat = interface->wSeat();
+    if (!seat) {
+        qCWarning(lcTlInput) << "Keyboard settings associated with a destroyed seat";
+        return false;
+    }
+
+    auto *seatConfig = seatUserConfig(seat);
 
     if (!configurationReady(seatConfig)) {
         const auto initialize = [this, interface = QPointer<KeyboardSettingsInterfaceV1>(interface)] {
@@ -177,7 +183,13 @@ bool InputManager::initializeKeyboardSettings(KeyboardSettingsInterfaceV1 *inter
 
 void InputManager::onMousePointerConfigCreated(PointerDeviceConfigurationV1 *config)
 {
-    auto *ownerConfig = seatUserConfig(config->wSeat());
+    WSeat *seat = config->wSeat();
+    if (!seat) {
+        qCWarning(lcTlInput) << "Mouse configuration associated with a destroyed seat";
+        return;
+    }
+
+    auto *ownerConfig = seatUserConfig(seat);
     if (!configurationReady(ownerConfig)) {
         const auto initialize = [this, interface = QPointer<PointerDeviceConfigurationV1>(config)] {
             if (interface)
@@ -187,7 +199,7 @@ void InputManager::onMousePointerConfigCreated(PointerDeviceConfigurationV1 *con
         connect(ownerConfig, &SeatUserDConfig::configInitializeFailed, this, initialize);
         return;
     }
-    auto *seatConfig = seatUserConfig(config->wSeat());
+    auto *seatConfig = seatUserConfig(seat);
 
     PointerDeviceConfigurationV1::FeatureFlags features;
     features.setFlag(PointerDeviceConfigurationV1::ScrollFactor);
@@ -255,7 +267,10 @@ void InputManager::onMousePointerConfigCreated(PointerDeviceConfigurationV1 *con
 void InputManager::onMousePointerConfigApplied(PointerDeviceConfigurationV1::ChangeFlags changes)
 {
     auto *interface = static_cast<PointerDeviceConfigurationV1 *>(sender());
-    auto *seatConfig = seatUserConfig(interface->wSeat());
+    WSeat *seat = interface->wSeat();
+    if (!seat)
+        return;
+    auto *seatConfig = seatUserConfig(seat);
 
     if (changes.testFlag(PointerDeviceConfigurationV1::ScrollFactorChanged)) {
         seatConfig->setPointerScrollFactor(interface->scrollFactor());
@@ -279,12 +294,18 @@ void InputManager::onMousePointerConfigApplied(PointerDeviceConfigurationV1::Cha
         seatConfig->setMouseNaturalScroll(interface->naturalScroll());
     }
 
-    Q_EMIT settingsChanged(interface->wSeat());
+    Q_EMIT settingsChanged(seat);
 }
 
 void InputManager::onTouchpadPointerConfigCreated(PointerDeviceConfigurationV1 *config)
 {
-    auto *ownerConfig = seatUserConfig(config->wSeat());
+    WSeat *seat = config->wSeat();
+    if (!seat) {
+        qCWarning(lcTlInput) << "Touchpad configuration associated with a destroyed seat";
+        return;
+    }
+
+    auto *ownerConfig = seatUserConfig(seat);
     if (!configurationReady(ownerConfig)) {
         const auto initialize = [this, interface = QPointer<PointerDeviceConfigurationV1>(config)] {
             if (interface)
@@ -337,7 +358,7 @@ void InputManager::onTouchpadPointerConfigCreated(PointerDeviceConfigurationV1 *
         }
     }
 
-    auto *seatConfig = seatUserConfig(config->wSeat());
+    auto *seatConfig = seatUserConfig(seat);
 
     config->sendFeature(features, true);
     config->sendScrollFactor(seatConfig->pointerScrollFactor(), true);
@@ -358,7 +379,10 @@ void InputManager::onTouchpadPointerConfigCreated(PointerDeviceConfigurationV1 *
 void InputManager::onTouchpadPointerConfigApplied(PointerDeviceConfigurationV1::ChangeFlags changes)
 {
     auto *interface = static_cast<PointerDeviceConfigurationV1 *>(sender());
-    auto *seatConfig = seatUserConfig(interface->wSeat());
+    WSeat *seat = interface->wSeat();
+    if (!seat)
+        return;
+    auto *seatConfig = seatUserConfig(seat);
 
     if (changes.testFlag(PointerDeviceConfigurationV1::ScrollFactorChanged)) {
         seatConfig->setPointerScrollFactor(interface->scrollFactor());
@@ -386,14 +410,17 @@ void InputManager::onTouchpadPointerConfigApplied(PointerDeviceConfigurationV1::
 
     if (changes.testFlag(PointerDeviceConfigurationV1::AccelerationProfileChanged))
         seatConfig->setTouchpadAccelerationProfile(interface->accelerationProfile());
-    Q_EMIT settingsChanged(interface->wSeat());
+    Q_EMIT settingsChanged(seat);
 }
 
 void InputManager::onKeyboardSettingsApplied(KeyboardSettingsInterfaceV1::ChangeFlags changes)
 {
     KeyboardSettingsInterfaceV1 *interface =
         static_cast<KeyboardSettingsInterfaceV1 *>(sender());
-    auto *seatConfig = seatUserConfig(interface->wSeat());
+    WSeat *seat = interface->wSeat();
+    if (!seat)
+        return;
+    auto *seatConfig = seatUserConfig(seat);
 
     if (!configurationReady(seatConfig)) {
         interface->sendFailed();
@@ -416,7 +443,7 @@ void InputManager::onKeyboardSettingsApplied(KeyboardSettingsInterfaceV1::Change
         seatConfig->setXkbOptions(interface->xkbOptions());
     }
 
-    Q_EMIT settingsChanged(interface->wSeat());
+    Q_EMIT settingsChanged(seat);
 }
 
 void InputManager::applyNumLockToKeyboards()

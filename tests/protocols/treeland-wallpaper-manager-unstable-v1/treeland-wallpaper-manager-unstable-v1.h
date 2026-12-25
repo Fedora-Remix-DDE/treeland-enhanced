@@ -19,6 +19,7 @@ struct wm_server_state {
     int second_created;
     int output_valid;
     int has_username;
+    int reference_surface_valid;
 };
 
 struct test_result {

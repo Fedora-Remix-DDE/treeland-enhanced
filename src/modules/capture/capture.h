@@ -399,8 +399,9 @@ public:
 
     inline CaptureSource::CaptureSourceHint captureSourceHint() const
     {
-        return captureManager() ? captureManager()->contextInSelection()->sourceHint()
-                                : CaptureSource::CaptureSourceHint();
+        CaptureManagerV1 *manager = captureManager();
+        CaptureContextV1 *context = manager ? manager->contextInSelection() : nullptr;
+        return context ? context->sourceHint() : CaptureSource::CaptureSourceHint();
     }
 
     ToolBarModel *toolBarModel() const;
@@ -431,6 +432,7 @@ private:
     void setItemSelectionMode(bool itemSelection);
     CaptureSource *selectedSource() const;
     void setSelectedSource(CaptureSource *newSelectedSource, const QRect &region);
+    WSurface *selectionMask() const;
     void handleItemSelectorSelectionRegionChanged();
     WOutputRenderWindow *renderWindow() const;
     void createImage();

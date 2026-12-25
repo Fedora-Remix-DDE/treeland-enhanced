@@ -170,6 +170,13 @@ void LayerShellExtensionObjectV1Private::onSurfaceDestroyed(struct wlr_surface *
     m_surfaceDestroy.disconnect();
     q->endResize();
     nativeSurface = nullptr;
+    // The protocol requires the extension object to be destroyed together
+    // with its wl_surface. Defer the resource destruction out of the native
+    // destroy signal so wlroots and Waylib finish detaching listeners first.
+    QMetaObject::invokeMethod(q, [this]() {
+        if (Resource *res = resource())
+            wl_resource_destroy(res->handle);
+    }, Qt::QueuedConnection);
 }
 
 LayerShellExtensionObjectV1Private::LayerShellExtensionObjectV1Private(
@@ -192,7 +199,7 @@ LayerShellExtensionObjectV1Private::LayerShellExtensionObjectV1Private(
                          &RootSurfaceContainer::moveResizeFinised,
                          q,
                          [this](SurfaceWrapper *wrapper) {
-                             if (!resizingSeat || !wrapper)
+                             if (!resizingSeat || !wrapper || !nativeSurface)
                                  return;
 
                              if (auto *wlrSurface = wlr_surface_from_resource(nativeSurface)) {
@@ -394,6 +401,8 @@ LayerShellExtensionObjectV1::~LayerShellExtensionObjectV1()
 
 WSurface *LayerShellExtensionObjectV1::wSurface() const
 {
+    if (!d->nativeSurface)
+        return nullptr;
     return WSurface::fromHandle(wlr_surface_from_resource(d->nativeSurface));
 }
 

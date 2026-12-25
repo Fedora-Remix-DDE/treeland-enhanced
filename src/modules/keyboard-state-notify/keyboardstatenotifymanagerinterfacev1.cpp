@@ -7,6 +7,7 @@
 #include "seatmanager.h"
 #include "common/treelandlogging.h"
 #include "treelandconfig.hpp"
+#include "common/wlresourcedestroywatcher.h"
 
 #include <winputdevice.h>
 #include <wscoplistener.h>
@@ -232,8 +233,11 @@ void TreelandKeyboardStateNotifyManagerInterfaceV1Private::onModifiersEvent(WSea
         return;
 
     for (auto *watcher : std::as_const(s_watchers)) {
-        if (watcher->seat() && watcher->wSeat() != seat)
-            continue;
+        if (watcher->seatSpecified()) {
+            WSeat *watcherSeat = watcher->wSeat();
+            if (!watcherSeat || watcherSeat != seat)
+                continue;
+        }
 
         const uint32_t changed = changedLocks & uint32_t(watcher->modifiers());
         if (changed == 0)
@@ -307,7 +311,8 @@ public:
                                            wl_resource *_seat);
 
     KeyboardStateWatcherV1 *q = nullptr;
-    wl_resource *seat = nullptr;
+    WlResourceDestroyWatcher seatWatcher;
+    bool seatSpecified = false;
     KeyboardStateWatcherV1::ModifierTypes modifiers;
     KeyboardStateWatcherV1::ModifierTypes pendingModifiers;
     KeyboardStateWatcherV1::WatchFlags flags;
@@ -326,7 +331,8 @@ KeyboardStateWatcherV1Private::KeyboardStateWatcherV1Private(KeyboardStateWatche
                                                                wl_resource *_seat)
     : QtWaylandServer::treeland_keyboard_state_watcher_v1(resource)
     , q(_q)
-    , seat(_seat)
+    , seatWatcher(_seat)
+    , seatSpecified(_seat != nullptr)
 {
 }
 
@@ -371,9 +377,11 @@ void KeyboardStateWatcherV1Private::apply([[maybe_unused]] Resource *resource)
     if (modifiers == 0)
         return;
 
-    auto *wSeat = q->wSeat();
+    WSeat *wSeat = q->wSeat();
     QList<WSeat *> seats;
-    if (wSeat) {
+    if (q->seatSpecified()) {
+        if (!wSeat)
+            return;
         seats.append(wSeat);
     } else {
         auto *server = WaylandServer::instance();
@@ -458,17 +466,24 @@ KeyboardStateWatcherV1::WatchFlags KeyboardStateWatcherV1::flags() const
 
 wl_resource *KeyboardStateWatcherV1::seat() const
 {
-    return d->seat;
+    return d->seatWatcher.resource();
+}
+
+bool KeyboardStateWatcherV1::seatSpecified() const
+{
+    return d->seatSpecified;
 }
 
 WSeat *KeyboardStateWatcherV1::wSeat() const
 {
-    if (!d->seat)
+    wl_resource *seat = d->seatWatcher.resource();
+    if (!seat)
         return nullptr;
 
     struct wlr_seat_client *seat_client =
-        wlr_seat_client_from_resource(d->seat);
-    Q_ASSERT_X(seat_client, __func__, "KeyboardStateWatcherV1 get wlr_seat_client failed.");
+        wlr_seat_client_from_resource(seat);
+    if (!seat_client || !seat_client->seat)
+        return nullptr;
     return WSeat::fromHandle(seat_client->seat);
 }
 
