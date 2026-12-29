@@ -63,7 +63,7 @@ void WCursorPrivate::sendEnterEvent(WInputDevice *device)
     W_Q(WCursor);
     Q_ASSERT(device->qtDevice());
     const QPointF global = q->position();
-    const QPointF local = global - eventWindow->position();
+    const QPointF local = eventWindow->mapFromGlobal(global);
     QEnterEvent event(local, local, global, device->qtDevice<QPointingDevice>());
     QCoreApplication::sendEvent(eventWindow, &event);
 }

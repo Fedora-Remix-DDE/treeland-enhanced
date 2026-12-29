@@ -897,6 +897,30 @@ private Q_SLOTS:
         QVERIFY(layout->outputs().contains(restored->output()));
     }
 
+    void renderWindowAcceptsNegativeLayoutCoordinates()
+    {
+        auto *server = WaylandServer::instance();
+        auto *root = server->rootSurfaceContainer();
+        auto *layout = root->outputLayout();
+        auto *window = server->window();
+        QVERIFY(root->primaryOutput() && window);
+
+        auto *output = root->primaryOutput()->output();
+        QVERIFY(output && layout->outputs().contains(output));
+        const QPoint previous = output->position();
+        const auto restore = qScopeGuard([&] { layout->move(output, previous); });
+        const QPoint negativePosition(-350, -220);
+        layout->move(output, negativePosition);
+
+        wlr_box bounds;
+        wlr_output_layout_get_box(layout->handle(), nullptr, &bounds);
+        QCOMPARE(window->geometry(), QRect(bounds.x, bounds.y, bounds.width, bounds.height));
+        const QPointF point(negativePosition + QPoint(25, 30));
+        QVERIFY(QRectF(window->geometry()).contains(point));
+        QCOMPARE(window->mapFromGlobal(point), point);
+        QCOMPARE(window->mapToGlobal(point), point);
+    }
+
     void mirrorUsesWholeFractionallyScaledRotatedSourceBuffer()
     {
         auto *server = WaylandServer::instance();

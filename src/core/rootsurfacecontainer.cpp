@@ -52,24 +52,19 @@ void RootSurfaceContainer::init(WServer *server)
 {
     m_outputLayout = new WOutputLayout(server);
     m_cursor->setLayout(m_outputLayout);
-    connect(m_outputLayout, &WOutputLayout::implicitWidthChanged, this, [this] {
-        const auto width = m_outputLayout->implicitWidth();
-        window()->setWidth(width);
-        setWidth(width);
-    });
-
-    connect(m_outputLayout, &WOutputLayout::implicitHeightChanged, this, [this] {
-        const auto height = m_outputLayout->implicitHeight();
-        window()->setHeight(height);
-        setHeight(height);
-    });
-
     // Listen on the native wlr_output_layout change signal (fires on add,
     // remove, reposition and commit-triggered reconfiguration), matching the
     // baseline qw_output_layout::notify_change wiring.
     m_outputLayoutListenerOwner = std::make_unique<WListenerOwner>();
     m_outputLayout->listeners(m_outputLayoutListenerOwner.get())->add(
         &m_outputLayout->handle()->events.change, this, [this] {
+        // Qt Quick checks PointerHandler events against the render window's
+        // geometry. Include screens placed to the left of or above (0, 0).
+        wlr_box bounds;
+        wlr_output_layout_get_box(m_outputLayout->handle(), nullptr, &bounds);
+        window()->setGeometry(bounds.x, bounds.y, bounds.width, bounds.height);
+        setSize(QSizeF(bounds.width, bounds.height));
+
         for (auto output : std::as_const(outputs())) {
             output->updatePositionFromLayout();
         }

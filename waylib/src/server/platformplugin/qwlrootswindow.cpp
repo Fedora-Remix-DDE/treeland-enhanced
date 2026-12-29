@@ -101,6 +101,23 @@ void QWlrootsRenderWindow::setGeometry(const QRect &rect)
     QWindowSystemInterface::handleGeometryChange(window(), rect);
 }
 
+bool QWlrootsRenderWindow::isEmbedded() const
+{
+    // Use the platform coordinate mapping: this offscreen window's Qt Quick
+    // scene is in compositor layout coordinates, even if its bounds move.
+    return true;
+}
+
+QPoint QWlrootsRenderWindow::mapToGlobal(const QPoint &pos) const
+{
+    return pos;
+}
+
+QPoint QWlrootsRenderWindow::mapFromGlobal(const QPoint &pos) const
+{
+    return pos;
+}
+
 WId QWlrootsRenderWindow::winId() const
 {
     return reinterpret_cast<WId>(const_cast<QWlrootsRenderWindow*>(this));

@@ -41,6 +41,9 @@ public:
 
     void initialize() override;
     void setGeometry(const QRect &rect) override;
+    bool isEmbedded() const override;
+    QPoint mapToGlobal(const QPoint &pos) const override;
+    QPoint mapFromGlobal(const QPoint &pos) const override;
 
     WId winId() const override;
     qreal devicePixelRatio() const override;

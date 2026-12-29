@@ -361,7 +361,7 @@ public:
         Q_ASSERT(device);
         QWindow *w = cursor->eventWindow();
         const QPointF &global = cursor->position();
-        const QPointF local = w ? global - QPointF(w->position()) : QPointF();
+        const QPointF local = w ? w->mapFromGlobal(global) : QPointF();
 
         // During DnD the pointer is grabbed by wlr_drag: report no held buttons
         // so Qt PointerHandlers (e.g. title bar DragHandler) don't start a drag
@@ -1442,7 +1442,7 @@ void WSeat::notifyButton(WCursor *cursor, WInputDevice *device, Qt::MouseButton 
 
     QWindow *w = cursor->eventWindow();
     const QPointF &global = cursor->position();
-    const QPointF local = w ? global - QPointF(w->position()) : QPointF();
+    const QPointF local = w ? w->mapFromGlobal(global) : QPointF();
     auto et = state == WLR_BUTTON_PRESSED ? QEvent::MouseButtonPress : QEvent::MouseButtonRelease;
 
     QMouseEvent e(et, local, global, button,
@@ -1468,7 +1468,7 @@ void WSeat::notifyAxis(WCursor *cursor, WInputDevice *device, wl_pointer_axis_so
 
     QWindow *w = cursor->eventWindow();
     const QPointF &global = cursor->position();
-    const QPointF local = w ? global - QPointF(w->position()) : QPointF();
+    const QPointF local = w ? w->mapFromGlobal(global) : QPointF();
 
     // Refer to https://github.com/qt/qtwayland/blob/774c0be247bd04362fc7713919ac151c44e34ced/src/client/qwaylandinputdevice.cpp#L1089
     // The direction in Qt event is in the opposite direction of wayland one, generate a event identical to Qt's direction.
@@ -1533,7 +1533,7 @@ void WSeat::notifyGestureBegin(WCursor *cursor, WInputDevice *device, [[maybe_un
     auto qwDevice = qobject_cast<QPointingDevice*>(device->qtDevice());
     auto *w = cursor->eventWindow();
     const QPointF &global = cursor->position();
-    const QPointF local = w ? global - QPointF(w->position()) : QPointF();
+    const QPointF local = w ? w->mapFromGlobal(global) : QPointF();
 
     WGestureEvent e(libInputGestureType, Qt::NativeGestureType::BeginNativeGesture, qwDevice,
                     fingers, local, local, global, 0, QPointF(0, 0));
@@ -1551,7 +1551,7 @@ void WSeat::notifyGestureUpdate(WCursor *cursor, WInputDevice *device, [[maybe_u
     auto qwDevice = qobject_cast<QPointingDevice*>(device->qtDevice());
     auto *w = cursor->eventWindow();
     const QPointF &global = cursor->position();
-    const QPointF local = w ? global - QPointF(w->position()) : QPointF();
+    const QPointF local = w ? w->mapFromGlobal(global) : QPointF();
     if (!delta.isNull()) {
         WGestureEvent e(libInputGestureType, Qt::NativeGestureType::PanNativeGesture, qwDevice,
                         d->gestureFingers, local, local, global, 0, delta);
@@ -1584,7 +1584,7 @@ void WSeat::notifyGestureEnd(WCursor *cursor, WInputDevice *device, [[maybe_unus
     auto qwDevice = qobject_cast<QPointingDevice*>(device->qtDevice());
     auto *w = cursor->eventWindow();
     const QPointF &global = cursor->position();
-    const QPointF local = w ? global - QPointF(w->position()) : QPointF();
+    const QPointF local = w ? w->mapFromGlobal(global) : QPointF();
 
     WGestureEvent e(libInputGestureType, Qt::NativeGestureType::EndNativeGesture, qwDevice,
                     d->gestureFingers, local, local, global, 0, QPointF(0, 0));
@@ -1603,7 +1603,7 @@ void WSeat::notifyHoldBegin(WCursor *cursor, WInputDevice *device, uint32_t time
     auto qwDevice = qobject_cast<QPointingDevice*>(device->qtDevice());
     auto *w = cursor->eventWindow();
     const QPointF &global = cursor->position();
-    const QPointF local = w ? global - QPointF(w->position()) : QPointF();
+    const QPointF local = w ? w->mapFromGlobal(global) : QPointF();
 
     WGestureEvent e(WGestureEvent::HoldGesture, Qt::NativeGestureType::BeginNativeGesture, qwDevice,
                     d->gestureFingers, local, local, global, 0, QPointF(0, 0));
@@ -1622,7 +1622,7 @@ void WSeat::notifyHoldEnd(WCursor *cursor, WInputDevice *device, uint32_t time_m
     auto qwDevice = qobject_cast<QPointingDevice*>(device->qtDevice());
     auto *w = cursor->eventWindow();
     const QPointF &global = cursor->position();
-    const QPointF local = w ? global - QPointF(w->position()) : QPointF();
+    const QPointF local = w ? w->mapFromGlobal(global) : QPointF();
 
     WGestureEvent e(WGestureEvent::HoldGesture, Qt::NativeGestureType::EndNativeGesture, qwDevice,
                     d->gestureFingers, local, local, global, 0, QPointF(0, 0));
