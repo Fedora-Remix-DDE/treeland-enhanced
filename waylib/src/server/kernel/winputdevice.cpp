@@ -3,6 +3,7 @@
 
 #include "winputdevice.h"
 #include "wseat.h"
+#include "woutput.h"
 #include "wscoplistener.h"
 #include "private/wglobal_p.h"
 #include "wayliblogging.h"
@@ -97,6 +98,7 @@ public:
 
     QPointer<QInputDevice> qtDevice;
     QPointer<QObject> hoverTarget;
+    QPointer<WOutput> output;
     WSeat *seat = nullptr;
     bool isVirtual = false;
 
@@ -192,6 +194,41 @@ WSeat *WInputDevice::seat() const
 {
     W_DC(WInputDevice);
     return d->seat;
+}
+
+QString WInputDevice::outputName() const
+{
+    auto *device = handle();
+    if (!device)
+        return {};
+
+    if (device->type == WLR_INPUT_DEVICE_POINTER) {
+        auto *pointer = wlr_pointer_from_input_device(device);
+        if (pointer && pointer->output_name)
+            return QString::fromUtf8(pointer->output_name);
+    } else if (device->type == WLR_INPUT_DEVICE_TOUCH) {
+        auto *touch = wlr_touch_from_input_device(device);
+        if (touch && touch->output_name)
+            return QString::fromUtf8(touch->output_name);
+    }
+
+    return {};
+}
+
+WOutput *WInputDevice::output() const
+{
+    W_DC(WInputDevice);
+    return d->output.data();
+}
+
+void WInputDevice::setOutput(WOutput *output)
+{
+    W_D(WInputDevice);
+    if (d->output == output)
+        return;
+
+    d->output = output;
+    Q_EMIT outputChanged();
 }
 
 void WInputDevice::setQtDevice(QInputDevice *device)

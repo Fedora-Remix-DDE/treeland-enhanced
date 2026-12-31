@@ -12,6 +12,7 @@
 #include <wlr_all.h>
 
 #include <QCursor>
+#include <QHash>
 #include <QPointer>
 
 WAYLIB_SERVER_BEGIN_NAMESPACE
@@ -49,6 +50,12 @@ public:
     void connect();
     void processCursorMotion(wlr_input_device *device, uint32_t time);
 
+    // Keep wlr_cursor's per-device output mapping in sync with the device's
+    // output binding. clearDeviceOutput() also detaches the output lifetime
+    // guard and is safe to call before wlr_cursor_detach_input_device().
+    void applyDeviceOutput(WInputDevice *device);
+    void clearDeviceOutput(WInputDevice *device);
+
     // Returns true when processCursorMotion should be skipped:
     //   No constraint/non-pointer: return false (caller proceeds).
     //   LOCKED: warp to lockedWarpTarget, return true.
@@ -70,6 +77,7 @@ public:
     QPointer<QWindow> eventWindow;
     QPointer<WOutputLayout> outputLayout;
     QList<WInputDevice*> deviceList;
+    QHash<WInputDevice*, QMetaObject::Connection> outputDestroyConnections;
 
     // for event data
     Qt::MouseButtons state = Qt::NoButton;

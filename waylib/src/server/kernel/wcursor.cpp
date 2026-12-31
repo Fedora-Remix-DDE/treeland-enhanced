@@ -52,10 +52,60 @@ WCursor::~WCursor()
     // the listeners are detached there).
     if (d->seat)
         d->seat->setCursor(nullptr);
+    for (auto *device : std::as_const(d->deviceList)) {
+        QObject::disconnect(device, nullptr, this, nullptr);
+        d->clearDeviceOutput(device);
+    }
+    d->deviceList.clear();
     if (d->outputLayout) {
         for (auto o : d->outputLayout->outputs())
             o->removeCursor(this);
     }
+}
+
+void WCursorPrivate::applyDeviceOutput(WInputDevice *device)
+{
+    if (!device || !handle || !deviceList.contains(device))
+        return;
+
+    if (auto it = outputDestroyConnections.find(device);
+        it != outputDestroyConnections.end()) {
+        QObject::disconnect(it.value());
+        outputDestroyConnections.erase(it);
+    }
+
+    WOutput *output = device->output();
+    if (!output || !output->handle()) {
+        wlr_cursor_map_input_to_output(handle.get(), device->handle(), nullptr);
+        return;
+    }
+
+    wlr_cursor_map_input_to_output(handle.get(), device->handle(), output->handle());
+
+    W_Q(WCursor);
+    outputDestroyConnections.insert(
+        device,
+        QObject::connect(output,
+                         &WOutput::beforeDestroy,
+                         q,
+                         [this, device = QPointer<WInputDevice>(device)] {
+                             if (!device)
+                                 return;
+                             outputDestroyConnections.remove(device);
+                             device->setOutput(nullptr);
+                         }));
+}
+
+void WCursorPrivate::clearDeviceOutput(WInputDevice *device)
+{
+    if (auto it = outputDestroyConnections.find(device);
+        it != outputDestroyConnections.end()) {
+        QObject::disconnect(it.value());
+        outputDestroyConnections.erase(it);
+    }
+
+    if (device && deviceList.contains(device) && handle)
+        wlr_cursor_map_input_to_output(handle.get(), device->handle(), nullptr);
 }
 
 void WCursorPrivate::sendEnterEvent(WInputDevice *device)
@@ -667,6 +717,12 @@ bool WCursor::attachInputDevice(WInputDevice *device)
                          << "of type" << static_cast<int>(device->type()) << "to cursor";
     wlr_cursor_attach_input_device(handle(), device->handle());
     d->deviceList << device;
+    connect(device, &WInputDevice::outputChanged, this,
+            [this, device = QPointer<WInputDevice>(device)] {
+                if (device)
+                    d_func()->applyDeviceOutput(device);
+            });
+    d->applyDeviceOutput(device);
 
     if (d->eventWindow) {
         Q_ASSERT(d->seat);
@@ -680,7 +736,7 @@ void WCursor::detachInputDevice(WInputDevice *device)
 {
     W_D(WCursor);
 
-    if (!d->deviceList.removeOne(device)) {
+    if (!d->deviceList.contains(device)) {
         qCDebug(lcWlCursor) << "Cannot detach device" << device->qtDevice()->name()
                              << "- not attached to this cursor";
         return;
@@ -688,6 +744,11 @@ void WCursor::detachInputDevice(WInputDevice *device)
 
     qCDebug(lcWlCursor) << "Detaching input device" << device->qtDevice()->name() 
                          << "from cursor";
+    QObject::disconnect(device, nullptr, this, nullptr);
+    // Clear the mapping while the device is still registered with the cursor;
+    // wlr_cursor_map_input_to_output refuses devices already detached.
+    d->clearDeviceOutput(device);
+    d->deviceList.removeOne(device);
     wlr_cursor_detach_input_device(handle(), device->handle());
 
     if (d->eventWindow && device->seat()) {

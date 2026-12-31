@@ -25,6 +25,7 @@ WAYLIB_SERVER_USE_NAMESPACE
 WAYLIB_SERVER_BEGIN_NAMESPACE
 class WBackend;
 class WCursor;
+class WOutput;
 class WOutputLayout;
 class WSeatEventFilter;
 WAYLIB_SERVER_END_NAMESPACE
@@ -131,5 +132,12 @@ private:
     QHash<WSeat *, QMetaObject::Connection> m_seatCleanupHooks;
     void hookSeat(WSeat *seat);
     void unhookSeat(WSeat *seat);
+    // Bind absolute input devices to the output whose coordinate space their
+    // events use, so wlroots applies the output transform instead of mapping
+    // their raw coordinates over the whole layout.
+    static bool deviceNeedsOutputMapping(const WInputDevice *device);
+    WAYLIB_SERVER_NAMESPACE::WOutput *inputOutputForDevice(const WInputDevice *device) const;
+    void updateInputOutputMapping(WInputDevice *device);
+    void updateAllInputOutputMappings();
     mutable QMap<WInputDevice*, WSeat*> m_deviceCache;
 };

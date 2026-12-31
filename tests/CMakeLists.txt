@@ -12,6 +12,7 @@ add_subdirectory(test_placement_tracker)
 add_subdirectory(test_output_startup)
 add_subdirectory(test_output_sync_policy)
 add_subdirectory(test_cursor_center)
+add_subdirectory(test_input_output_mapping)
 
 add_subdirectory(test_animation_switches)
 add_subdirectory(test_effect_levels)

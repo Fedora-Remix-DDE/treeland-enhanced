@@ -6,13 +6,16 @@
 #include <wlr_all.h>
 #include "common/treelandlogging.h"
 #include "dconfig/dconfigmanager.h"
+#include "core/rootsurfacecontainer.h"
 #include "core/waylandserver.h"
 #include "input/libinputconfig.h"
+#include "output/output.h"
 #include "seatuserconfig.hpp"
 #include "usermodel.h"
 
 #include <wbackend.h>
 #include <wcursor.h>
+#include <woutput.h>
 #include <woutputlayout.h>
 
 #include <QFile>
@@ -251,7 +254,9 @@ void SeatManager::assignDeviceToSeat(WInputDevice *device, const QString &seatNa
         qCDebug(lcTlSeat) << "Device" << device->name() << "assigned to fallback seat";
     } else {
         qCWarning(lcTlSeat) << "Cannot assign device" << device->name() << "- no seats available";
+        return;
     }
+    updateInputOutputMapping(device);
 }
 
 WSeat *SeatManager::autoAssignDevice(WInputDevice *device)
@@ -273,10 +278,12 @@ WSeat *SeatManager::autoAssignDevice(WInputDevice *device)
     if (targetSeat) {
         targetSeat->attachInputDevice(device);
         qCDebug(lcTlSeat) << "Device" << device->name() << "auto-assigned to seat" << targetSeat->name();
+        updateInputOutputMapping(device);
         return targetSeat;
     } else if (fallbackSeat()) {
         fallbackSeat()->attachInputDevice(device);
         qCDebug(lcTlSeat) << "Device" << device->name() << "auto-assigned to fallback seat";
+        updateInputOutputMapping(device);
         return fallbackSeat();
     }
 
@@ -657,6 +664,17 @@ void SeatManager::setupAllSeats(QQuickWindow *renderWindow,
     m_renderWindow = renderWindow;
     m_layout = layout;
     m_eventFilter = eventFilter;
+    if (m_layout) {
+        connect(m_layout, &WOutputLayout::outputsChanged,
+                this, &SeatManager::updateAllInputOutputMappings, Qt::UniqueConnection);
+    }
+    if (auto *server = WaylandServer::instance(); server && server->rootSurfaceContainer()) {
+        connect(server->rootSurfaceContainer(),
+                &RootSurfaceContainer::primaryOutputChanged,
+                this,
+                &SeatManager::updateAllInputOutputMappings,
+                Qt::UniqueConnection);
+    }
     for (auto *seat : std::as_const(m_seats)) {
         if (!seat->handle()) {
             qCWarning(lcTlSeat) << "Seat" << seat->name() << "has no native handle, skipping configuration";
@@ -683,6 +701,7 @@ void SeatManager::setupAllSeats(QQuickWindow *renderWindow,
             seat->setEventFilter(eventFilter);
         }
     }
+    updateAllInputOutputMappings();
 }
 
 void SeatManager::connectBackendSignals(WBackend *backend)
@@ -773,6 +792,8 @@ void SeatManager::assignDevice(WInputDevice *device,
         assignedSeat->setKeyboardFocusWindow(renderWindow);
     }
 
+    updateInputOutputMapping(device);
+
     m_deviceCache[device] = assignedSeat;
     Q_EMIT deviceAssigned(device);
 }
@@ -818,6 +839,70 @@ WSeat *SeatManager::getSeatForEvent(QInputEvent *event) const
 void SeatManager::clearDeviceCache(WInputDevice *device)
 {
     m_deviceCache.remove(device);
+}
+
+bool SeatManager::deviceNeedsOutputMapping(const WInputDevice *device)
+{
+    if (!device)
+        return false;
+    // Backend-tied devices (nested Wayland/X11 pointers and touch devices)
+    // report the output they belong to. Physical panel devices without that
+    // metadata are still absolute and need a fallback output.
+    if (!device->outputName().isEmpty())
+        return true;
+    return device->type() == WInputDevice::Type::Touch
+        || device->type() == WInputDevice::Type::Tablet;
+}
+
+WOutput *SeatManager::inputOutputForDevice(const WInputDevice *device) const
+{
+    if (!device || !m_layout)
+        return nullptr;
+
+    const auto &outputs = m_layout->outputs();
+    if (outputs.isEmpty())
+        return nullptr;
+
+    const QString outputName = device->outputName();
+    if (!outputName.isEmpty()) {
+        for (auto *output : outputs) {
+            if (output && output->name() == outputName)
+                return output;
+        }
+        return nullptr;
+    }
+
+    // Physical touch/tablet devices carry no per-output metadata from the
+    // backend. Bind them to the sole layout output, otherwise to the primary
+    // layout output; an explicit mapping can replace this binding later.
+    if (outputs.size() == 1)
+        return outputs.first();
+
+    if (auto *server = WaylandServer::instance(); server && server->rootSurfaceContainer()) {
+        if (auto *primary = server->rootSurfaceContainer()->primaryOutput()) {
+            if (auto *native = primary->output(); native && outputs.contains(native))
+                return native;
+        }
+    }
+
+    return outputs.first();
+}
+
+void SeatManager::updateInputOutputMapping(WInputDevice *device)
+{
+    if (!deviceNeedsOutputMapping(device))
+        return;
+    device->setOutput(inputOutputForDevice(device));
+}
+
+void SeatManager::updateAllInputOutputMappings()
+{
+    for (auto *seat : std::as_const(m_seats)) {
+        if (!seat)
+            continue;
+        for (auto *device : seat->deviceList())
+            updateInputOutputMapping(device);
+    }
 }
 
 void SeatManager::activateSessionSeats(SessionSeatManager *domain)

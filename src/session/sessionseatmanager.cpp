@@ -201,19 +201,8 @@ void SessionSeatManager::handleNewVirtualPointer(wlr_virtual_pointer_v1_new_poin
     });
     seat->attachInputDevice(device);
 
-    auto *output = event->suggested_output ? WOutput::fromHandle(event->suggested_output) : nullptr;
-    if (!output)
-        return;
-
-    const auto updateMapping = [device, output = QPointer<WOutput>(output)] {
-        auto *seat = device->seat();
-        if (auto *cursor = seat ? seat->cursor() : nullptr)
-            wlr_cursor_map_input_to_output(cursor->handle(), device->handle(),
-                                           output ? output->handle() : nullptr);
-    };
-    updateMapping();
-    connect(seat, &WSeat::cursorChanged, device, updateMapping);
-    connect(output, &QObject::destroyed, device, updateMapping);
+    if (auto *output = event->suggested_output ? WOutput::fromHandle(event->suggested_output) : nullptr)
+        device->setOutput(output);
 }
 
 WSeat *SessionSeatManager::fallbackSeat() const

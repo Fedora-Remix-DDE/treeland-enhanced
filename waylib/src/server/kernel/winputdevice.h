@@ -17,6 +17,7 @@ QT_END_NAMESPACE
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
 class WSeat;
+class WOutput;
 class WInputDevicePrivate;
 class WBackendPrivate;
 class WInputMethodHelper;
@@ -47,6 +48,7 @@ private:
 };
 class WAYLIB_SERVER_EXPORT WInputDevice : public QObject, public WObject
 {
+    Q_OBJECT
     W_DECLARE_PRIVATE(WInputDevice)
 public:
     enum class Type {
@@ -86,10 +88,22 @@ public:
     void setSeat(WSeat *seat);
     WSeat *seat() const;
     QString devicePath() const;
+    // Output reported by backends whose input devices are tied to an output
+    // (for example the nested Wayland and X11 pointers/touch devices).
+    QString outputName() const;
+    // Output whose coordinate space an absolute input device uses. WCursor
+    // keeps wlr_cursor's per-device mapping in sync with this binding while
+    // the device is attached, and clears the mapping before the output is
+    // destroyed. nullptr leaves the device mapped to the whole layout.
+    WOutput *output() const;
+    void setOutput(WOutput *output);
 
     bool isVirtual() const;
 
     LibinputPointerType libinputPointerType() const;
+Q_SIGNALS:
+    void outputChanged();
+
 private:
     friend class QWlrootsIntegration;
     friend class WSeat;
