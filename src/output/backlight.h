@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <QString>
+
 #include <wglobal.h>
 
 WAYLIB_SERVER_BEGIN_NAMESPACE
@@ -14,14 +16,20 @@ WAYLIB_SERVER_USE_NAMESPACE
 class Backlight
 {
 public:
-    Backlight(const QString &name);
+    explicit Backlight(const QString &name);
     ~Backlight();
     static Backlight* createForOutput(WOutput* output);
+    static QString selectBacklightName(const QString &outputName,
+                                       uint connectorId,
+                                       const QString &backlightDir = QStringLiteral("/sys/class/backlight"));
+    static bool isInternalOutputName(const QString &outputName);
+    bool isValid() const { return m_valid; }
     qreal brightness() const;
     qreal setBrightness(qreal brightness);
     qreal stepSize() const { return m_maxBrightness > 0 ? 1.0 / m_maxBrightness : 1.0; }
 private:
-    qlonglong m_maxBrightness;
-    qlonglong m_brightnessLevel;
+    qlonglong m_maxBrightness = 0;
+    qlonglong m_brightnessLevel = 0;
     QString m_name;
+    bool m_valid = false;
 };
